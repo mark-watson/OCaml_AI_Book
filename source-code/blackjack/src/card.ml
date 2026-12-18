@@ -20,7 +20,7 @@ let card_value c =
   | Eight -> 8 | Nine -> 9 | Ten -> 10 | Jack -> 10 | Queen -> 10 | King -> 10
   | Ace -> 11
 
-(* 52 cards, ranks outer and suits inner, matching the Haskell deck order. *)
+(* 52 cards, ranks outer and suits inner. *)
 let ordered_card_deck =
   List.concat_map
     (fun r -> List.map (fun s -> { rank = r; suit = s }) all_suits)
@@ -36,4 +36,17 @@ let suit_char = function
 
 let show_card c = rank_char c.rank ^ suit_char c.suit
 let show_hand cs = String.concat " " (List.map show_card cs)
-let hand_value cs = List.fold_left (fun acc c -> acc + card_value c) 0 cs
+
+(* Count Aces as 11 and reduce by 10 per Ace while total exceeds 21. *)
+let hand_value cs =
+  let total, aces =
+    List.fold_left
+      (fun (sum, aces) c ->
+        (sum + card_value c, if c.rank = Ace then aces + 1 else aces))
+      (0, 0) cs
+  in
+  let rec adjust sum remaining_aces =
+    if sum > 21 && remaining_aces > 0 then adjust (sum - 10) (remaining_aces - 1)
+    else sum
+  in
+  adjust total aces

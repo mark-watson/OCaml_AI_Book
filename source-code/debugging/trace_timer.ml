@@ -1,9 +1,6 @@
-(* Debug tracing. Haskell has Debug.Trace; OCaml has no built-in trace, so we
-   write a tiny helper that prints to stderr and returns its value unchanged.
-
-   OCaml is strict, so a plain [trace msg x] would evaluate [x] before printing.
-   To keep Haskell's "print when demanded" flavour we build the primes as a lazy
-   [Seq.t], so each element is forced (and traced) only when taken. *)
+(* Debug tracing to stderr over a lazy sequence of primes.
+   Because OCaml is strict, building primes as a lazy [Seq.t] ensures each
+   element is forced and traced only when demanded. *)
 
 let trace msg x = Printf.eprintf "%s\n%!" msg; x
 
@@ -21,9 +18,10 @@ let any_calculation_will_do' n =
   |> List.of_seq
 
 let any_calculation_will_do n =
-  ignore (trace (Printf.sprintf "+++ any_calculation_will_do: %d" n) ());
+  Printf.eprintf "+++ any_calculation_will_do: %d\n%!" n;
   any_calculation_will_do' n
 
 let () =
   let primes = any_calculation_will_do 5 in
+  assert (primes = [ 2; 3; 5; 7; 11 ]);
   Printf.printf "[%s]\n" (String.concat "; " (List.map string_of_int primes))

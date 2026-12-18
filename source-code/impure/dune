@@ -1,2 +1,15 @@
+(library
+ (name util)
+ (wrapped false)
+ (modules util))
+
 (executables
- (names do_let_example do_let_example2 do_let_example3 fmap_example common_words))
+ (names do_let_example do_let_example2 do_let_example3 fmap_example common_words)
+ (modules do_let_example do_let_example2 do_let_example3 fmap_example common_words)
+ (libraries util))
+
+(test
+ (name test_impure)
+ (modules test_impure)
+ (libraries util)
+ (deps text1.txt text2.txt))

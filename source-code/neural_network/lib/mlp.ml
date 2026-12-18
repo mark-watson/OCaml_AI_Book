@@ -12,12 +12,20 @@ type t = layer array
 (* The gradient of the loss with respect to one layer's weights and biases. *)
 type grad = { dw : float array array; db : float array }
 
-let sigmoid x = 1. /. (1. +. exp (-.x))
+let sigmoid x =
+  if x >= 0. then 1. /. (1. +. exp (-.x))
+  else
+    let e = exp x in
+    e /. (1. +. e)
 
 (* [create [2; 8; 1]] builds a network with 2 inputs, one hidden layer of 8
    units, and 1 output. Weights start small and random (Glorot uniform), which
    breaks the symmetry between units; biases start at zero. *)
 let create ?(seed = 42) sizes =
+  if List.length sizes < 2 then
+    invalid_arg "Mlp.create: need input and output sizes";
+  if not (List.for_all (fun s -> s > 0) sizes) then
+    invalid_arg "Mlp.create: all layer sizes must be positive";
   let rng = Random.State.make [| seed |] in
   let layer n_in n_out =
     let limit = sqrt (6. /. float_of_int (n_in + n_out)) in
@@ -30,13 +38,17 @@ let create ?(seed = 42) sizes =
     | n_in :: (n_out :: _ as rest) -> layer n_in n_out :: layers rest
     | _ -> []
   in
-  if List.length sizes < 2 then invalid_arg "Mlp.create: need input and output sizes";
   Array.of_list (layers sizes)
 
 (* z_j = b_j + sum_i w_ji * x_i for every unit j in the layer. *)
 let affine l x =
+  let x_len = Array.length x in
   Array.mapi
     (fun j row ->
+      if x_len <> Array.length row then
+        invalid_arg
+          (Printf.sprintf "Mlp.affine: expected input length %d, got %d"
+             (Array.length row) x_len);
       let s = ref l.b.(j) in
       Array.iteri (fun i wi -> s := !s +. (wi *. x.(i))) row;
       !s)
@@ -62,6 +74,10 @@ let predict net x =
 let example_loss net x target =
   let eps = 1e-12 in
   let out = predict net x in
+  if Array.length out <> Array.length target then
+    invalid_arg
+      (Printf.sprintf "Mlp.example_loss: expected target length %d, got %d"
+         (Array.length out) (Array.length target));
   let total = ref 0. in
   Array.iteri
     (fun j t ->
@@ -71,8 +87,15 @@ let example_loss net x target =
   !total
 
 let loss net data =
-  List.fold_left (fun acc (x, t) -> acc +. example_loss net x t) 0. data
-  /. float_of_int (List.length data)
+  match data with
+  | [] -> invalid_arg "Mlp.loss: empty dataset"
+  | _ ->
+      let total, count =
+        List.fold_left
+          (fun (acc, n) (x, t) -> (acc +. example_loss net x t, n + 1))
+          (0., 0) data
+      in
+      total /. float_of_int count
 
 (* Backpropagation for one example. [delta] holds dLoss/dz for the current
    layer. With a sigmoid output and cross-entropy loss it starts out as simply
@@ -131,10 +154,24 @@ let train ?(seed = 1) ?(on_epoch = fun _ -> ()) ~epochs ~lr net data =
     on_epoch epoch
   done
 
-(* Fraction of examples whose single output lands on the right side of 0.5. *)
+(* Fraction of examples where every output lands on the right side of 0.5. *)
 let accuracy net data =
-  let correct =
-    List.length
-      (List.filter (fun (x, t) -> (predict net x).(0) > 0.5 = (t.(0) > 0.5)) data)
-  in
-  float_of_int correct /. float_of_int (List.length data)
+  match data with
+  | [] -> invalid_arg "Mlp.accuracy: empty dataset"
+  | _ ->
+      let correct, total =
+        List.fold_left
+          (fun (c, n) (x, t) ->
+            let out = predict net x in
+            if Array.length out <> Array.length t then
+              invalid_arg
+                (Printf.sprintf
+                   "Mlp.accuracy: expected target length %d, got %d"
+                   (Array.length out) (Array.length t));
+            let ok =
+              Array.for_all2 (fun o ti -> (o > 0.5) = (ti > 0.5)) out t
+            in
+            ((if ok then c + 1 else c), n + 1))
+          (0, 0) data
+      in
+      float_of_int correct /. float_of_int total

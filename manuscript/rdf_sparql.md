@@ -64,35 +64,34 @@ Each step feeds its updated binding into the next. If any position fails, the wh
 A query has several patterns, and every result must satisfy all of them at once. That is a join, and it needs backtracking: for each way of matching the first pattern, try every way of matching the rest. Some languages use a list monad for this; OCaml expresses the same idea with `List.concat_map` and `List.filter_map`:
 
 ```ocaml
-let rec evaluate_patterns graph = function
-  | [] -> [ StringMap.empty ]
-  | pat :: pats ->
+let evaluate_patterns graph patterns =
+  List.fold_left
+    (fun bindings pat ->
       List.concat_map
-        (fun ctx -> List.filter_map (fun triple -> match_triple ctx pat triple) graph)
-        (evaluate_patterns graph pats)
+        (fun ctx ->
+          List.filter_map (fun triple -> match_triple ctx pat triple) graph)
+        bindings)
+    [ StringMap.empty ] patterns
 ```
 
-Read it from the base case up. With no patterns, there is one solution: the empty binding. With a pattern and a rest, first solve the rest to get a list of bindings. Then for each of those bindings `ctx`, try `pat` against every triple in the graph, keeping the matches. `List.filter_map` drops the failures and keeps the successful bindings; `List.concat_map` flattens the list-of-lists into one list of solutions. This is the whole join in five lines.
+The fold starts with one solution: the empty binding. For each pattern in left-to-right order, it matches `pat` against every triple in the graph under each binding `ctx`. `List.filter_map` drops failures and keeps successful bindings; `List.concat_map` flattens the list-of-lists into one list of solutions.
 
-Running a query evaluates the patterns, then projects each binding down to just the requested variables, and removes duplicates:
+Running a query evaluates the patterns, projects each binding to the requested variables as `node option` values, and removes duplicates:
 
 ```ocaml
 let run_query graph query =
-  let all_bindings = evaluate_patterns graph (List.rev query.where_clause) in
+  let all_bindings = evaluate_patterns graph query.where_clause in
   let project binding =
-    List.map
-      (fun v ->
-        match StringMap.find_opt v binding with Some n -> n | None -> Lit "NULL")
-      query.vars
+    List.map (fun v -> StringMap.find_opt v binding) query.vars
   in
   nub (List.map project all_bindings)
 ```
 
-`nub` is an order-preserving duplicate remover. The engine is now complete: a store, a matcher, a join, and projection, in about 70 lines.
+Returning `node option` keeps unbound variables distinct from literal strings; `format_node_opt` prints `None` as `UNBOUND`. `nub` uses a `Hashtbl` to remove duplicates in order while staying tail-recursive. The interface file `src/simple_rdf.mli` exposes the types, matcher, query engine, and parser.
 
 ## Running Queries as Data
 
-The file `bin/simple.ml` loads a small social graph and builds queries directly as values. Here is the graph and a join query, "who likes someone who likes them back":
+The file `bin/demo_common.ml` defines a small social graph (`my_graph`) and a table printer (`print_table`), shared by both executables. The file `bin/simple.ml` builds queries directly as values. Here is the graph and a join query, "who likes someone who likes them back":
 
 ```ocaml
 let my_graph =
@@ -124,7 +123,7 @@ The figure shows the whole graph. Each triple is an arrow from subject to object
 
 ## Parsing SPARQL Text
 
-Writing queries as records is fine for a program, but a real query comes as text. The file `bin/with_sparql.ml` adds a small recursive descent parser that turns SPARQL text into the same `select_query` record. It walks the input with a cursor held in a `ref`:
+Writing queries as records works well in code, but real queries arrive as text. `src/simple_rdf.ml` includes `Simple_rdf.parse_query`, a small recursive descent parser that turns SPARQL text into the same `select_query` record, and `bin/with_sparql.ml` calls it on sample queries. The parser walks the input with a cursor held in a `ref`:
 
 ```ocaml
 let parse_query input =
@@ -151,15 +150,11 @@ let parse_query_node () =
       let s = munch (fun c -> c <> '>') in
       expect '>';
       QTerm (IRI s)
-  | Some '"' ->
-      incr pos;
-      let s = munch (fun c -> c <> '"') in
-      expect '"';
-      QTerm (Lit s)
-  | _ -> QTerm (IRI (munch1 is_alnum "term"))
+  | Some '"' -> QTerm (Lit (parse_literal ()))
+  | _ -> QTerm (IRI (munch1 is_ident "term"))
 ```
 
-A `?` starts a variable, a `<` starts an IRI, a `"` starts a literal, and anything else is a bare term. The top level reads `SELECT`, then the variables, then `WHERE`, then the patterns inside the braces, and returns a `result`: `Ok query` on success or `Error message` on a parse failure. Returning a `result` keeps parse errors out of the exception path, so the caller handles them with a plain `match`.
+A `?` starts a variable, a `<` starts an IRI, a `"` starts a literal (with `parse_literal` handling standard escape sequences), and anything else is a bare identifier term matched by `is_ident`. The top level reads `SELECT`, then the variables, then `WHERE`, then the patterns inside the braces, and returns a `result`: `Ok query` on success or `Error message` on a parse failure. Returning a `result` keeps parse errors out of the exception path, so the caller handles them with a plain `match`.
 
 ## Querying DBpedia Over HTTP
 
@@ -172,35 +167,63 @@ let query_uri ?(endpoint = dbpedia) ?(format = "json") sparql =
     [ ("query", sparql); ("format", format) ]
 ```
 
-The `?endpoint` and `?format` are optional arguments with defaults, so a caller can just pass the query. Decoding the standard SPARQL 1.1 JSON results is a short walk down the structure: `results`, then `bindings`, then each row's named variable and its `value`:
+The `?endpoint` and `?format` are optional arguments with defaults, so a caller can just pass the query. Decoding the standard SPARQL 1.1 JSON results walks `results`, then `bindings`, then each row's named variable and its `value`, returning a `result` so malformed JSON produces an `Error` instead of raising:
 
 ```ocaml
 let values_of_json var json =
   let open Yojson.Safe.Util in
-  json |> member "results" |> member "bindings" |> to_list
-  |> List.filter_map (fun binding ->
-         match binding |> member var with
-         | `Null -> None
-         | v -> Some (v |> member "value" |> to_string))
+  try
+    let values =
+      json |> member "results" |> member "bindings" |> to_list
+      |> List.filter_map (fun binding ->
+             match binding |> member var with
+             | `Null -> None
+             | v -> Some (v |> member "value" |> to_string))
+    in
+    Ok values
+  with
+  | Type_error (msg, _) -> Error ("invalid SPARQL JSON response: " ^ msg)
 ```
 
-The program in `bin/main.ml` asks DBpedia for IBM's English abstract. It sends an HTTP GET with an `Accept` header and handles both HTTP and network errors:
+The program in `bin/main.ml` asks DBpedia for IBM's English abstract. It sends an HTTP GET with an `Accept` header, applies a 30-second timeout, and handles network, HTTP, and JSON errors:
 
 ```ocaml
 let run query var =
   let uri = Sparql.query_uri query in
-  let headers = Cohttp.Header.of_list [ ("Accept", "application/sparql-results+json") ] in
-  Lwt.catch
-    (fun () ->
+  let headers =
+    Cohttp.Header.of_list [ ("Accept", "application/sparql-results+json") ]
+  in
+  let http_call () =
+    let request =
       let* resp, body = Cohttp_lwt_unix.Client.get ~headers uri in
       let* body_str = Cohttp_lwt.Body.to_string body in
       let code = Cohttp.Code.code_of_status (Cohttp.Response.status resp) in
-      if code <> 200 then Lwt.return (Error (Printf.sprintf "HTTP error: %d" code))
-      else Lwt.return (Ok (Sparql.values_of_json var (Yojson.Safe.from_string body_str))))
-    (fun exn -> Lwt.return (Error ("Network error: " ^ Printexc.to_string exn)))
+      Lwt.return_ok (code, body_str)
+    in
+    let timeout =
+      let* () = Lwt_unix.sleep request_timeout_s in
+      Lwt.return_error
+        (Printf.sprintf "Request timed out after %.0fs" request_timeout_s)
+    in
+    Lwt.pick [ request; timeout ]
+  in
+  let* response =
+    Lwt.catch http_call (fun exn ->
+      Lwt.return_error ("Network error: " ^ Printexc.to_string exn))
+  in
+  match response with
+  | Error _ as err -> Lwt.return err
+  | Ok (code, body_str) ->
+    if not (Cohttp.Code.is_success code) then
+      Lwt.return_error (Printf.sprintf "HTTP error %d: %s" code body_str)
+    else
+      match Yojson.Safe.from_string body_str with
+      | exception Yojson.Json_error msg ->
+        Lwt.return_error ("JSON parsing error: " ^ msg)
+      | json -> Lwt.return (Sparql.values_of_json var json)
 ```
 
-This uses the same Lwt library as the database chapter, with a nicer syntax: `open Lwt.Syntax` gives you `let*`, which binds the result of a promise, so `let* resp, body = ... get ...` waits for the HTTP response. `Lwt.catch` runs the body and routes any exception to the handler, turning a network failure into a clean `Error`.
+This uses the same Lwt library as the database chapter, with `open Lwt.Syntax` providing `let*` to bind promises. `Lwt.pick` races the HTTP request against `Lwt_unix.sleep request_timeout_s` so a stalled server does not hang the program. `Lwt.catch` turns network exceptions into `Error`, and the final match checks the HTTP status code and JSON syntax before passing the parsed JSON to `Sparql.values_of_json`.
 
 ## Running Both
 

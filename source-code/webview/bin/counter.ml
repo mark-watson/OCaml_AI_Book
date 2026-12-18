@@ -1,5 +1,5 @@
 (* Counter app: JavaScript buttons call backend handlers over the bridge.
-   OCaml port of the Haskell webkit-haskell CounterApp. Open the printed URL. *)
+   Open the printed URL in a browser. *)
 
 let page =
   {html|<!DOCTYPE html>
@@ -30,14 +30,17 @@ let page =
     const display = document.getElementById('counter');
     const info = document.getElementById('info');
     const set = (r) => { display.textContent = r.count; };
-    async function increment() { set(await window.webkit_haskell.invoke('increment', {})); }
-    async function decrement() { set(await window.webkit_haskell.invoke('decrement', {})); }
-    async function reset() { set(await window.webkit_haskell.invoke('reset', {})); }
+    async function increment() { set(await window.webview.invoke('increment', {})); }
+    async function decrement() { set(await window.webview.invoke('decrement', {})); }
+    async function reset() { set(await window.webview.invoke('reset', {})); }
     async function init() {
-      set(await window.webkit_haskell.invoke('get-count', {}));
-      const s = await window.webkit_haskell.invoke('get-system-info', {});
-      info.innerHTML = 'Backend: ' + s.language + ' v' + s.version +
-        '<br>Platform: ' + s.os + ' (' + s.arch + ')';
+      set(await window.webview.invoke('get-count', {}));
+      const s = await window.webview.invoke('get-system-info', {});
+      info.replaceChildren(
+        document.createTextNode('Backend: ' + s.language + ' v' + s.version),
+        document.createElement('br'),
+        document.createTextNode('Platform: ' + s.os + ' (' + s.arch + ')')
+      );
     }
     init();
   </script>
@@ -46,6 +49,7 @@ let page =
 
 let () =
   let app = Webview.create () in
+  (* Note: this counter state is shared across all browser tabs. *)
   let count = ref 0 in
   let counted () = `Assoc [ ("count", `Int !count) ] in
   Webview.register app "increment" (fun _ -> incr count; counted ());

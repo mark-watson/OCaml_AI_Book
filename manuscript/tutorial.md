@@ -83,32 +83,33 @@ OCaml code takes data apart with pattern matching. The file `source-code/pure/co
 
 ```ocaml
 let head' = function
-  | x :: _ -> x
-  | [] -> failwith "head': empty list"
+  | x :: _ -> Some x
+  | [] -> None
 
 let tail' = function
-  | _ :: xs -> xs
-  | [] -> failwith "tail': empty list"
+  | _ :: xs -> Some xs
+  | [] -> None
 
-let rec double_list = function
+let[@tail_mod_cons] rec double_list = function
   | [] -> []
   | x :: xs -> (2 * x) :: double_list xs
 ```
 
-The keyword `function` starts a match on the last argument. Each `|` line is a case: a pattern on the left, a result on the right. The underscore `_` matches anything and binds no name. A function that calls itself needs the `rec` keyword, as in `double_list`.
+The keyword `function` starts a match on the last argument. Each `|` line is a case: a pattern on the left, a result on the right. The underscore `_` matches anything and binds no name. Both `head'` and `tail'` return `Some` on a non-empty list and `None` on an empty list instead of raising an exception. A function that calls itself needs the `rec` keyword, as in `double_list`. The `[@tail_mod_cons]` attribute tells the OCaml compiler to turn list-building recursion into a tail-recursive loop so long lists do not overflow the stack.
 
 You can write your own `map`. It applies a function `f` to every element:
 
 ```ocaml
-let rec map' f = function
+let[@tail_mod_cons] rec map' f = function
   | [] -> []
   | x :: xs -> f x :: map' f xs
 ```
 
-In practice you use the standard `List.map` instead. The file also defines a `range` helper with `List.init`, which builds a list from an index function:
+In practice you use the standard `List.map` instead. The file also defines a `range` helper with `List.init`, which builds a list from an index function and returns `[]` when `b < a`:
 
 ```ocaml
-let range a b = List.init (b - a + 1) (fun i -> a + i)
+let range a b =
+  if b < a then [] else List.init (b - a + 1) (fun i -> a + i)
 ```
 
 Run the file to see all of this at work:
@@ -128,17 +129,18 @@ let age_to_string age =
 
 Because `if` returns a value, you use its result directly. There is no need for a separate variable to hold the answer.
 
-## Branching and Option Values
+## Guards and Option Values
 
-OCaml has no guard syntax on plain definitions, so you branch with nested `if` or with `match`. The file `source-code/pure/guards.ml` shows both, and it introduces the `option` type, OCaml's safe stand-in for a missing value:
+OCaml supports boolean guards in `match` cases with the `when` keyword. The file `source-code/pure/guards.ml` uses a `when` guard in `spaceship`, and it introduces the `option` type for a value that might be missing:
 
 ```ocaml
 let spaceship n =
-  if n < 0 then -1
-  else if n = 0 then 0
-  else 1
+  match n with
+  | n when n < 0 -> -1
+  | 0 -> 0
+  | _ -> 1
 
-let random_maybe_value n =
+let maybe_even n =
   if n mod 2 = 0 then Some n else None
 
 let show_opt = function
@@ -198,10 +200,11 @@ let times10_elements = List.map (fun x -> x * 10)
 Both functions are defined by giving `List.map` just its first argument. This is partial application: a function of two arguments, given one, returns a function that wants the rest. You then chain them:
 
 ```ocaml
-let new_list = times10_elements @@ double_odd_elements a_list
+let new_list = times10_elements @@ double_odd_elements a_list in
+let new_list_pipe = a_list |> double_odd_elements |> times10_elements in
 ```
 
-To build a reusable pipeline, compose the two functions. OCaml has no built-in compose operator, so the file defines one:
+Both lines compute the same result: `@@` reads right to left, while `|>` reads left to right. To build a reusable function from two functions, compose them. OCaml has no built-in compose operator, so the file defines one:
 
 ```ocaml
 let compose f g x = f (g x) in
@@ -216,15 +219,13 @@ OCaml's standard `Map` is a functor: you apply it to a key module to get a map t
 module StringMap = Map.Make (String)
 
 let a_test_map =
-  StringMap.of_seq (List.to_seq [ ("height", 120); ("weight", 15) ])
+  StringMap.of_list [ ("height", 120); ("weight", 15) ]
 
 let get_numeric_value key a_map =
-  match StringMap.find_opt key a_map with
-  | Some v -> v
-  | None -> -1
+  Option.value ~default:(-1) (StringMap.find_opt key a_map)
 ```
 
-`Map.Make (String)` builds a new module, `StringMap`, whose functions all use string keys. Lookups return an `option`, so `find_opt` gives `Some v` when the key is present and `None` when it is not. This functor pattern, applying one module to another to get a new module, is one of OCaml's best features, and you will see it again with sets and databases.
+`Map.Make (String)` builds a new module, `StringMap`, whose functions all use string keys. `StringMap.of_list` builds a map from key-value pairs. Lookups return an `option`, so `find_opt` gives `Some v` when the key is present and `None` when it is not; `Option.value ~default:(-1)` returns `v` for `Some v` and `-1` for `None`. This functor pattern, applying one module to another to get a new module, is one of OCaml's best features, and you will see it again with sets and databases.
 
 ## Variant Types and a Custom Order
 

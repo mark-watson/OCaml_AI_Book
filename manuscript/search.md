@@ -21,59 +21,83 @@ Only `type_` is always present; the rest are `option`, so a result with no descr
 
 ## Decoding Optional Fields
 
-Decoding these fields needs a small helper, because each one might be JSON `null`. The `opt` function takes a converter and returns `None` for `null` or `Some value` otherwise:
-
-```ocaml
-let opt conv = function `Null -> None | v -> Some (conv v)
-```
-
-With `opt` in hand, decoding a whole result reads cleanly. Each line pipes the field through `opt` and the right converter:
+`Yojson.Safe.Util` provides `to_int_option`, `to_bool_option`, and `to_string_option`, which return `None` for JSON `null` and `Some value` otherwise. Wrapping the decode in `try ... with Type_error` turns any type mismatch into an `Error` instead of a crash:
 
 ```ocaml
 let web_result_of_json json =
   let open Yojson.Safe.Util in
-  {
-    type_ = json |> member "type" |> to_string;
-    index = json |> member "index" |> opt to_int;
-    all = json |> member "all" |> opt to_bool;
-    title = json |> member "title" |> opt to_string;
-    url = json |> member "url" |> opt to_string;
-    description = json |> member "description" |> opt to_string;
-  }
+  try
+    Ok
+      {
+        type_ = json |> member "type" |> to_string;
+        index = json |> member "index" |> to_int_option;
+        all = json |> member "all" |> to_bool_option;
+        title = json |> member "title" |> to_string_option;
+        url = json |> member "url" |> to_string_option;
+        description = json |> member "description" |> to_string_option;
+      }
+  with
+  | Type_error (msg, _) -> Error ("invalid web result: " ^ msg)
 ```
 
-`opt to_string` reads a string or gives `None`; `opt to_int` and `opt to_bool` do the same for numbers and booleans. This little combinator replaces the special optional-field accessor a JSON library might give you, and it works for any type.
+`web_result_of_json` returns `(web_result, string) result`, so callers handle malformed fields with a plain `match`.
 
 ## Formatting a Result
 
-Turning a result into a readable line means handling the missing fields. `format_result` prints each field or `N/A`, and trims a long description to 100 characters:
+Turning a result into a readable line means handling missing fields and trimming long descriptions without splitting multi-byte UTF-8 characters. `truncate_utf8` steps by whole Unicode characters using `String.get_utf_8_uchar` and `Uchar.utf_decode_length`:
 
 ```ocaml
+let truncate_utf8 max_chars s =
+  let len = String.length s in
+  let rec loop byte_pos chars =
+    if byte_pos >= len then s
+    else if chars >= max_chars then String.sub s 0 byte_pos
+    else
+      let d = String.get_utf_8_uchar s byte_pos in
+      let step = Uchar.utf_decode_length d in
+      loop (byte_pos + step) (chars + 1)
+  in
+  loop 0 0
+
 let format_result r =
   let field label = function Some v -> label ^ v | None -> "N/A" in
   let title = field "Title: " r.title in
   let url = field "URL: " r.url in
   let desc =
     match r.description with
-    | Some d ->
-      let d = if String.length d > 100 then String.sub d 0 100 else d in
-      "Description: " ^ d
+    | Some d -> "Description: " ^ truncate_utf8 100 d
     | None -> "N/A"
   in
   String.concat " | " [ title; url; desc ]
 ```
 
-The local `field` helper takes a label and an `option`, and returns the labeled value or `N/A`. Decoding a whole response gives the query line followed by one formatted line per result:
+The local `field` helper takes a label and an `option`, and returns the labeled value or `N/A`. Decoding a whole response returns `(string list, string) result`: the query line followed by one formatted line per result, or an empty result list when `web` or `web.results` is absent:
 
 ```ocaml
 let suggestions_of_json json =
   let open Yojson.Safe.Util in
-  let original = json |> member "query" |> member "original" |> to_string in
-  let results =
-    json |> member "web" |> member "results" |> to_list
-    |> List.map web_result_of_json
-  in
-  ("Original Query: " ^ original) :: List.map format_result results
+  try
+    let original = json |> member "query" |> member "original" |> to_string in
+    let raw_results =
+      match json |> member "web" with
+      | `Null -> []
+      | web -> (
+        match web |> member "results" with
+        | `Null -> []
+        | results -> to_list results)
+    in
+    let rec decode_all acc = function
+      | [] -> Ok (List.rev acc)
+      | item :: rest -> (
+        match web_result_of_json item with
+        | Ok r -> decode_all (format_result r :: acc) rest
+        | Error _ as err -> err)
+    in
+    match decode_all [] raw_results with
+    | Ok formatted -> Ok (("Original Query: " ^ original) :: formatted)
+    | Error _ as err -> err
+  with
+  | Type_error (msg, _) -> Error ("invalid search response: " ^ msg)
 ```
 
 ## The HTTP Call
@@ -91,21 +115,37 @@ let get_search_suggestions ~api_key query =
     Cohttp.Header.of_list
       [ ("Accept", "application/json"); ("X-Subscription-Token", api_key) ]
   in
-  Lwt.catch
-    (fun () ->
+  let http_call () =
+    let request =
       let* resp, body = Cohttp_lwt_unix.Client.get ~headers uri in
       let* body_str = Cohttp_lwt.Body.to_string body in
       let code = Cohttp.Code.code_of_status (Cohttp.Response.status resp) in
-      if code <> 200 then Lwt.return (Error (Printf.sprintf "HTTP error: %d" code))
-      else
-        match Yojson.Safe.from_string body_str with
-        | json -> Lwt.return (Ok (Brave.suggestions_of_json json))
-        | exception e ->
-          Lwt.return (Error ("JSON parsing error: " ^ Printexc.to_string e)))
-    (fun exn -> Lwt.return (Error ("Network error: " ^ Printexc.to_string exn)))
+      Lwt.return_ok (code, body_str)
+    in
+    let timeout =
+      let* () = Lwt_unix.sleep request_timeout_s in
+      Lwt.return_error
+        (Printf.sprintf "Request timed out after %.0fs" request_timeout_s)
+    in
+    Lwt.pick [ request; timeout ]
+  in
+  let* response =
+    Lwt.catch http_call (fun exn ->
+      Lwt.return_error ("Network error: " ^ Printexc.to_string exn))
+  in
+  match response with
+  | Error _ as err -> Lwt.return err
+  | Ok (code, body_str) ->
+    if not (Cohttp.Code.is_success code) then
+      Lwt.return_error (Printf.sprintf "HTTP error %d: %s" code body_str)
+    else
+      match Yojson.Safe.from_string body_str with
+      | exception Yojson.Json_error msg ->
+        Lwt.return_error ("JSON parsing error: " ^ msg)
+      | json -> Lwt.return (Brave.suggestions_of_json json)
 ```
 
-The key goes in the `X-Subscription-Token` header. The call handles three kinds of failure, each as a distinct `Error`: a non-200 status, a JSON parse error (caught with the `exception e` case in the `match`), and a network exception (caught by `Lwt.catch`). The main function reads the query from the command line and the key from the environment:
+The key goes in the `X-Subscription-Token` header. `Lwt.pick` races the GET request against a 30-second timeout, and `Lwt.catch` turns network exceptions into `Error`. Non-2xx statuses, JSON syntax errors, and schema errors from `Brave.suggestions_of_json` each return a distinct `Error`. The main function reads the query from the command line and rejects a missing or empty API key:
 
 ```ocaml
 let () =
@@ -113,8 +153,9 @@ let () =
     match Array.to_list Sys.argv with _ :: q :: _ -> q | _ -> "OCaml programming"
   in
   match Sys.getenv_opt "BRAVE_SEARCH_API_KEY" with
-  | None ->
-    print_endline "Error: BRAVE_SEARCH_API_KEY environment variable not set.";
+  | None | Some "" ->
+    Printf.eprintf
+      "Error: BRAVE_SEARCH_API_KEY environment variable not set.\n";
     exit 1
   | Some api_key -> ( ... )
 ```
@@ -131,4 +172,4 @@ dune exec ./bin/main.exe -- "OCaml programming"
 dune runtest
 ```
 
-The program prints the original query and up to five results, one per line. Because the decode lives in `brave.ml` and takes a parsed JSON value, the tests decode a saved sample response offline, so `dune runtest` needs no token and no network. The `opt` combinator you saw here is worth keeping: whenever you decode JSON with fields that may be absent, one small `opt conv` function handles them all.
+The program prints the original query and up to five results, one per line. Because the decoders live in `lib/brave.ml` and return `result`, the tests check valid responses, missing fields, UTF-8 truncation, and malformed JSON offline, with no token and no network.

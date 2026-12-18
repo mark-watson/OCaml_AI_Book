@@ -5,10 +5,15 @@ let make_deck =
     (fun s -> List.map (fun r -> { suit = s; rank = r }) all_ranks)
     all_suits
 
-let shuffle lst =
+let shuffle ?rng lst =
   let a = Array.of_list lst in
+  let rand_int =
+    match rng with
+    | Some st -> Random.State.int st
+    | None -> Random.int
+  in
   for i = Array.length a - 1 downto 1 do
-    let j = Random.int (i + 1) in
+    let j = rand_int (i + 1) in
     let t = a.(i) in
     a.(i) <- a.(j);
     a.(j) <- t
@@ -77,7 +82,9 @@ let hand_longest_suit hand =
   let cmp (l1, s1) (l2, s2) =
     match compare l2 l1 with 0 -> compare s2 s1 | c -> c
   in
-  snd (List.hd (List.sort cmp lengths))
+  match List.sort cmp lengths with
+  | (_, s) :: _ -> s
+  | [] -> Spades
 
 let hand_suit_hcp hand suit =
   List.fold_left (fun a c -> if c.suit = suit then a + card_hcp c else a) 0 hand

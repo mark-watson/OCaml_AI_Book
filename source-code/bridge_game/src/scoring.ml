@@ -3,6 +3,8 @@ open Types
 type rubber_state = {
   ns_below : int;
   ew_below : int;
+  ns_below_total : int;
+  ew_below_total : int;
   ns_above : int;
   ew_above : int;
   ns_games : int;
@@ -15,8 +17,9 @@ type rubber_state = {
 
 let new_rubber_state =
   {
-    ns_below = 0; ew_below = 0; ns_above = 0; ew_above = 0; ns_games = 0;
-    ew_games = 0; ns_vulnerable = false; ew_vulnerable = false;
+    ns_below = 0; ew_below = 0; ns_below_total = 0; ew_below_total = 0;
+    ns_above = 0; ew_above = 0; ns_games = 0; ew_games = 0;
+    ns_vulnerable = false; ew_vulnerable = false;
     current_dealer = North; deals_played = 0;
   }
 
@@ -60,10 +63,18 @@ let score_rubber_deal level strain tricks_won declarer doubled rs =
     let rs1, new_below =
       if ns_side then
         let nb = rs.ns_below + below_score in
-        ({ rs with ns_below = nb; ns_above = rs.ns_above + above_score }, nb)
+        ( { rs with
+            ns_below = nb;
+            ns_below_total = rs.ns_below_total + below_score;
+            ns_above = rs.ns_above + above_score },
+          nb )
       else
         let nb = rs.ew_below + below_score in
-        ({ rs with ew_below = nb; ew_above = rs.ew_above + above_score }, nb)
+        ( { rs with
+            ew_below = nb;
+            ew_below_total = rs.ew_below_total + below_score;
+            ew_above = rs.ew_above + above_score },
+          nb )
     in
     let rs2 =
       if new_below >= 100 then
@@ -75,7 +86,7 @@ let score_rubber_deal level strain tricks_won declarer doubled rs =
                      ns_below = 0; ew_below = 0 }
       else rs1
     in
-    (rs2, below_score)
+    (rs2, below_score + above_score)
   end
   else begin
     let down = abs overtricks in
@@ -107,6 +118,10 @@ let rubber_bonus rs =
 
 let rubber_total_scores rs =
   let bonus, winner = rubber_bonus rs in
-  let ns_total = rs.ns_above + if winner = Some "N-S" then bonus else 0 in
-  let ew_total = rs.ew_above + if winner = Some "E-W" then bonus else 0 in
+  let ns_total =
+    rs.ns_below_total + rs.ns_above + if winner = Some "N-S" then bonus else 0
+  in
+  let ew_total =
+    rs.ew_below_total + rs.ew_above + if winner = Some "E-W" then bonus else 0
+  in
   (ns_total, ew_total)

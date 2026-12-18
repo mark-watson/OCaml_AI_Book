@@ -1,8 +1,8 @@
 # AI for Games
 
-Games are a classic proving ground for AI, and they exercise OCaml in ways the earlier chapters do not: game state that changes over many turns, rules that must be exactly right, and agents that choose moves. This chapter covers three games of rising difficulty. Blackjack, in `source-code/blackjack/`, shows immutable game state threaded through a console loop. Contract bridge, in `source-code/bridge_game/`, adds an AI that bids and plays. Go, in `source-code/go_playing_program/`, builds a full board engine with captures, ko, and scoring, plus a self-play agent.
+Games are a classic test for AI, and they exercise OCaml in ways the earlier chapters do not: game state that changes over many turns, rules that must be exact, and agents that choose moves. This chapter covers three games of rising difficulty. Blackjack, in `source-code/blackjack/`, shows immutable game state threaded through a console loop. Contract bridge, in `source-code/bridge_game/`, adds an AI that bids and plays. Go, in `source-code/go_playing_program/`, builds a full board engine with captures, ko, and scoring, plus a self-play agent.
 
-A common thread runs through all three: the game state is an immutable record, and each move returns a new state rather than changing the old one. This is the OCaml way to write a game, and it makes the rules easy to test.
+All three share one design: the game state is an immutable record, and each move returns a new state instead of changing the old one. This is the OCaml way to write a game, and it makes the rules easy to test.
 
 ## Blackjack
 
@@ -19,10 +19,21 @@ let ordered_card_deck =
     all_ranks
 ```
 
-`List.concat_map` runs a function that returns a list over each rank and flattens the result, so the two nested maps produce all 52 cards. Card values come from a simple match, with the hand value a fold:
+`List.concat_map` runs a function that returns a list over each rank and flattens the result, so the two nested maps produce all 52 cards. Card values come from a match, and `hand_value` handles soft Aces by counting each Ace as 11 and subtracting 10 per Ace while the total exceeds 21:
 
 ```ocaml
-let hand_value cs = List.fold_left (fun acc c -> acc + card_value c) 0 cs
+let hand_value cs =
+  let total, aces =
+    List.fold_left
+      (fun (sum, aces) c ->
+        (sum + card_value c, if c.rank = Ace then aces + 1 else aces))
+      (0, 0) cs
+  in
+  let rec adjust sum remaining_aces =
+    if sum > 21 && remaining_aces > 0 then adjust (sum - 10) (remaining_aces - 1)
+    else sum
+  in
+  adjust total aces
 ```
 
 Shuffling, in `src/shuffle.ml`, is the Fisher-Yates algorithm. It is the one place the game uses a mutable array, because the swap is clearest that way:
@@ -39,25 +50,27 @@ let shuffle lst =
   Array.to_list a
 ```
 
-The game state lives in `src/table.ml` as one record: the chip stacks, the cards dealt to each player, the current bet, and the deck. Player 0 is the human, player 1 is the dealer, and 2 and up are AI players. Because OCaml records do not change in place, updating one field means building a new record with `{ t with ... }`. Since the cards are a list of hands, the file adds a small helper to replace one element:
+The game state lives in `src/table.ml` as one record: the chip stacks, the cards dealt to each player, the current bet, and the deck. Player 0 is the human, player 1 is the dealer, and 2 through `n` are AI players, so both `chip_stacks` and `dealt_cards` have length `n + 1`. Because OCaml records do not change in place, updating one field means building a new record with `{ t with ... }`. Since the cards are a list of hands, the file adds a small helper to replace one element:
 
 ```ocaml
 let list_set i v lst = List.mapi (fun j x -> if j = i then v else x) lst
 ```
 
-Dealing a card shows the pattern. It takes the top card off the deck and prepends it to a player's hand, returning a new table:
+Dealing a card shows the pattern. It checks bounds, takes the top card off the deck, and prepends it to a player's hand, returning a new table:
 
 ```ocaml
 let deal_card_to_user' t player_index =
-  match t.card_deck with
-  | [] -> t
-  | next :: rest ->
-    let player_cards = next :: List.nth t.dealt_cards player_index in
-    {
-      t with
-      card_deck = rest;
-      dealt_cards = list_set player_index player_cards t.dealt_cards;
-    }
+  if player_index < 0 || player_index >= List.length t.dealt_cards then t
+  else
+    match t.card_deck with
+    | [] -> t
+    | next :: rest ->
+      let player_cards = next :: hand_of t player_index in
+      {
+        t with
+        card_deck = rest;
+        dealt_cards = list_set player_index player_cards t.dealt_cards;
+      }
 ```
 
 The AI rule is one line on top of that: the human always draws when asked, but an AI player draws only while its hand is under 17, the standard dealer rule:
@@ -76,6 +89,8 @@ let deal_cards t player_indices =
   List.fold_left deal_card_to_user t player_indices
 ```
 
+When the hand ends, `score_hands` settles each player's bet against the dealer via `settle_against_dealer`. A player who busts (score over 21) always loses the bet, even if the dealer also busts. Otherwise, a dealer bust pays the player, the higher score wins, and a tie pushes.
+
 Because every function takes a table and returns a new one, the whole game is a chain of pure transforms. The console front end in `bin/main.ml` reads a key, applies the matching transform, and prints the new table. Play it:
 
 ```bash
@@ -84,7 +99,7 @@ dune build
 dune exec ./bin/main.exe
 ```
 
-The controls are `h` to hit, `s` to stay, `1`/`2`/`3` to bet, `n` for a new hand, and `q` to quit.
+The controls are `h` to hit, `s` to stay, `1`/`2`/`3` to bet 10/20/30 between hands, `n` for a new hand, and `q` to quit.
 
 ## Contract Bridge
 
@@ -118,45 +133,49 @@ let is_balanced hand =
   sh = [ 4; 3; 3; 3 ] || sh = [ 4; 4; 3; 2 ] || sh = [ 5; 3; 3; 2 ]
 ```
 
-There is more: length points, shortness points, whether a suit has a stopper, and honor counts. These are the inputs a human bridge player uses, and the AI bidder in `src/bidding.ml` uses them to choose openings, responses, and rebids, including the common conventions Stayman, Blackwood, and Gerber. The play module chooses a card to follow suit, win a trick, or discard, and the scoring module keeps rubber score.
+There is more: length points, shortness points, whether a suit has a stopper, and honor counts. `Cards.shuffle ?rng` accepts an optional local `Random.State.t`, so `Engine.new_game` produces reproducible deals without changing global random state. The AI bidder in `src/bidding.ml` uses hand metrics to choose openings, responses, and rebids, including the common conventions Stayman, Blackwood, and Gerber. `Bidding.bid_index` enforces valid contract levels from 1 to 7, `is_legal_bid` checks bid order, doubles, and redoubles, and `extract_contract` inspects calls after the final suit bid in newest-first order so doubled and redoubled contracts score accurately. The play module chooses a card to follow suit, win a trick, or discard. The scoring module in `src/scoring.ml` keeps rubber score and tracks cumulative below-the-line totals (`ns_below_total` and `ew_below_total`) so points won in earlier games still count in `rubber_total_scores` after each game resets `ns_below` and `ew_below` to zero.
 
-The console driver in `bin/main.ml` runs one full deal with all four seats played by the AI. It reads whose turn it is from the engine, asks the AI for a bid or a card, and applies it, looping until the phase changes:
+Both `Engine.apply_bid` and `Engine.apply_card_play` validate legality and return a `result` (`Ok gs'` or `Error msg`). The console driver in `bin/main.ml` auto-plays deals across a rubber with all four seats controlled by the AI. It asks the engine whose turn it is, gets a bid or card from the AI, and matches the `result` until the phase changes:
 
 ```ocaml
 while !gs.phase = Bidding do
   match Engine.current_actor !gs with
-  | Some actor ->
+  | Some actor -> (
     let hand = Engine.PMap.find actor !gs.hands in
     let bid = Bidding.ai_select_bid hand !gs.bid_history actor !gs.dealer in
     Printf.printf "%-6s %s\n" (show_player actor) (show_bid bid);
-    gs := Engine.apply_bid bid !gs
+    match Engine.apply_bid bid !gs with
+    | Ok gs' -> gs := gs'
+    | Error msg ->
+      Printf.eprintf "Bidding error: %s\n" msg;
+      gs := { !gs with phase = Done })
   | None -> gs := { !gs with phase = Done }
 done;
 ```
 
-`Engine.PMap` is a `Map` keyed by player, so `PMap.find actor !gs.hands` gets a player's cards. The state `gs` is a `ref` holding the immutable game record; each `apply_bid` returns a new record that replaces it. Run a full deal:
+`Engine.PMap` is a `Map` keyed by player, so `PMap.find actor !gs.hands` gets a player's cards. The state `gs` is a `ref` holding the immutable game record; each `Ok gs'` replaces it. Run a rubber:
 
 ```bash
 cd source-code/bridge_game
 dune build
-dune exec ./bin/main.exe    # auto-plays one deal
+dune exec ./bin/main.exe    # auto-plays a rubber
 dune runtest
 ```
 
-The program prints the four hands, the auction bid by bid, the contract, the play trick by trick, and the final score. There is also a web version in `source-code/bridge_webkit/` that serves the same engine through a Dream server, using the JavaScript bridge from Chapter 11 so you can bid and play as South against the AI.
+The program prints the four hands, the auction bid by bid, the contract, the play trick by trick, each deal's score, and the rubber summary. There is also a web version in `source-code/bridge_webkit/` that serves the same engine through a Dream server. `src/controller.ml` (`Controller`) holds per-session game state via `Dream.memory_sessions`, `Payload.make_payload` masks opponents' hands (and an unexposed dummy hand) as `"??"` until scoring, and the injected `window.webview.invoke` shim posts JSON commands to `/bridge/<command>` so you can bid and play as South against the AI.
 
 ## Go
 
-Go has simple rules and deep play. The engine in `src/board.ml` gets the rules exactly right: captures, suicide, the ko rule, legal moves, area scoring, and eye detection. The board is a flat integer array, 0 for empty, 1 for black, 2 for white, and it is persistent: every move copies the array, so an old board is never changed:
+Go has simple rules and deep play. The engine in `src/board.ml` handles captures, suicide, the ko rule, legal moves, area scoring, and eye detection. `src/board.mli` exports `type board` as an abstract type, so callers must use the module's functions and can never mutate the grid array directly. Inside `board.ml`, the board is a flat integer array (0 for empty, 1 for black, 2 for white), and every move copies the array so an old board never changes:
 
 ```ocaml
 type board = {
-  grid : int array;
+  grid : int array; (* row-major; 0 empty, 1 black, 2 white *)
   sz : int;
   to_move : color;
-  prev_hash : int;      (* hash of the position before the last move, for ko *)
+  prev_grid : int array option; (* grid before the last move, for exact ko *)
   last_move : int option;
-  captures : int * int;
+  captures : int * int; (* (black's captures, white's captures) *)
 }
 ```
 
@@ -164,73 +183,97 @@ Two ideas drive the rules, and the figure shows both. Stones of one color that t
 
 ![Left: a white group and its liberties. Right: a black group with two eyes.](images/go_liberties_eyes.png)
 
-Finding a group is a flood fill with an explicit stack, so it never overflows on a big board:
+Finding a group is a flood fill with an explicit stack and a local `bool array` (`seen`) for constant-time membership checks, so it stays fast and never overflows on a big board:
 
 ```ocaml
 let flood_group grid sz color seed =
-  let rec go stack seen acc =
-    match stack with
-    | [] -> acc
-    | x :: xs ->
-      if ISet.mem x seen then go xs seen acc
-      else if grid.(x) <> color then go xs seen acc
-      else go (neighbors_raw sz x @ xs) (ISet.add x seen) (x :: acc)
-  in
-  go [ seed ] ISet.empty []
+  if grid.(seed) <> color then []
+  else
+    let seen = Array.make (sz * sz) false in
+    seen.(seed) <- true;
+    let rec go stack acc =
+      match stack with
+      | [] -> acc
+      | x :: xs ->
+        let r = x / sz and c = x mod sz in
+        let s = ref xs in
+        let push nb =
+          if (not seen.(nb)) && grid.(nb) = color then begin
+            seen.(nb) <- true;
+            s := nb :: !s
+          end
+        in
+        if r > 0 then push (x - sz);
+        if r < sz - 1 then push (x + sz);
+        if c > 0 then push (x - 1);
+        if c < sz - 1 then push (x + 1);
+        go !s (x :: acc)
+    in
+    go [ seed ] []
 ```
 
-Playing a stone is where the rules come together. `try_play_idx` returns an `option`: `Some new_board` for a legal move, `None` for an illegal one. It places the stone, removes any enemy groups it captures, and then checks two rules:
+Playing a stone is where the rules come together. `try_play_idx` returns an `option`: `Some new_board` for a legal move, `None` for an illegal one. It copies `b.grid`, places the stone, removes any enemy groups it captures, and then checks two rules:
 
 ```ocaml
 let try_play_idx b i =
-  if b.grid.(i) <> 0 then None
+  let sz = b.sz in
+  if i < 0 || i >= sz * sz || b.grid.(i) <> 0 then None
   else begin
     ...
-    let trial1, removed = remove_dead_groups trial0 sz enemy (neighbors_raw sz i) in
-    let own_libs = count_libs_of trial1 sz (flood_group trial1 sz color i) in
+    let trial = Array.copy b.grid in
+    trial.(i) <- color;
+    let removed =
+      remove_dead_groups_in_place trial sz enemy (neighbors_raw sz i)
+    in
+    let own_libs = count_libs_of trial sz (flood_group trial sz color i) in
     if own_libs = 0 then None (* suicide *)
     else
-      let new_hash = hash_grid trial1 in
-      if b.prev_hash <> 0 && new_hash = b.prev_hash then None (* ko *)
-      else Some { grid = trial1; ... }
+      let is_ko =
+        match b.prev_grid with
+        | Some prev -> grids_equal prev trial
+        | None -> false
+      in
+      if is_ko then None
+      else Some { grid = trial; prev_grid = Some b.grid; ... }
   end
 ```
 
-Two illegal moves fall out cleanly. A move that leaves your own group with no liberties is suicide, so it returns `None`. A move that recreates the position before the last move breaks the ko rule; the board keeps a hash of the previous position, and if the new position hashes to the same value, the move is `None`. Returning an `option` means the caller cannot forget to check: an illegal move has no board to play on.
+Two illegal moves fall out cleanly. A move that leaves your own group with no liberties is suicide, so it returns `None`. A move that recreates the grid before the last move breaks the ko rule; the board stores `prev_grid` and compares it directly with `grids_equal`, avoiding hash collisions. Returning an `option` means the caller cannot forget to check: an illegal move has no board to play on. `legal_moves` uses `try_play_idx` to filter all empty intersections, so it returns only legal moves and excludes suicide and ko.
 
-Scoring uses the Chinese area method: your stones plus the empty territory only your color surrounds. `compute_territory` floods each empty region and checks which colors touch it, and `area_score` adds stones and territory from Black's view.
+Scoring uses the Chinese area method: your stones plus the empty territory only your color surrounds. `compute_territory` floods each empty region and checks which colors touch it, and `area_score ?(komi = 0.0) b` returns a `float` score from Black's view minus `komi`.
 
-The agent in `src/agent.ml` is deliberately light. It plays a legal move, prefers moves that capture, and never fills its own eyes, which keeps its groups alive and makes self-play end:
+The agent in `src/agent.ml` is light. It uses the abstract `Board` API to play a legal move, prefers moves that capture, and never fills its own eyes, which keeps its groups alive and makes self-play end. `choose_move_and_board` builds each legal `(index, board)` pair once with `List.filter_map` so it does not run `try_play_idx` twice:
 
 ```ocaml
-let choose_move b =
+let choose_move_and_board b =
+  let sz = board_size b in
+  let n = sz * sz in
+  let color = to_move b in
   let candidates =
-    List.filter
+    List.filter_map
       (fun i ->
-        b.grid.(i) = 0
-        && (not (is_own_eye b i b.to_move))
-        && try_play_idx b i <> None)
-      (List.init (b.sz * b.sz) Fun.id)
+        if stone_at b i = Empty && not (is_own_eye b i color) then
+          match try_play_idx b i with
+          | Some b' -> Some (i, b')
+          | None -> None
+        else None)
+      (List.init n Fun.id)
   in
   match candidates with
-  | [] -> Pass
+  | [] -> (Pass, pass_move b)
   | _ ->
+    let base_caps = total_captures b in
     let capturing =
-      List.filter
-        (fun i ->
-          match try_play_idx b i with
-          | Some b' -> total_captures b' > total_captures b
-          | None -> false)
-        candidates
+      List.filter (fun (_, b') -> total_captures b' > base_caps) candidates
     in
-    let pick lst = List.nth lst (Random.int (List.length lst)) in
-    let i = match capturing with [] -> pick candidates | _ -> pick capturing in
-    Play (row_of b i, col_of b i)
+    let pool = match capturing with [] -> candidates | _ -> capturing in
+    let i, b' = List.nth pool (Random.int (List.length pool)) in
+    (Play (row_of b i, col_of b i), b')
 ```
 
 The candidate moves are the empty points that are legal and are not the agent's own eyes. If any candidate captures, the agent picks from those; otherwise it picks any candidate at random. Avoiding its own eyes is the key to termination: a group with two eyes is alive, and by refusing to fill them the agent leaves both groups standing, so the game reaches a natural end instead of self-destructing.
 
-The game loop lives in `src/selfplay.ml`. `Selfplay.play_game` starts from an empty board and asks the agent for moves until there are two passes in a row or a move cap is reached, then returns the final board and the move count. The driver in `bin/main.ml` plays one game and prints the board and the score:
+The game loop lives in `src/selfplay.ml`. `Selfplay.play_game` starts from an empty board and calls `Agent.choose_move_and_board` until there are two passes in a row or a move cap is reached, then returns the final board and the move count. `Selfplay.result_of ?(komi = 0.0)` turns `area_score ~komi` into `Black_wins`, `White_wins`, or `Draw`. The driver in `bin/main.ml` plays one game and prints the board and the score:
 
 ```bash
 cd source-code/go_playing_program
@@ -239,11 +282,11 @@ dune exec ./bin/main.exe
 dune runtest
 ```
 
-It prints the final board with `X` for black and `O` for white, the capture counts, and the area score. The full Go program this was ported from had a much larger AI stack with Monte Carlo tree search and joseki libraries; this port keeps the complete, correct board engine and a simple agent, which is enough to play and score a real game. That split is a good lesson: get the rules exactly right in a small, tested engine, and you can grow the intelligence on top of it later.
+It prints the final board with `X` for black and `O` for white, the capture counts, and the area score. The full Go program this was ported from had a much larger AI stack with Monte Carlo tree search and joseki libraries; this port keeps the complete, correct board engine and a simple agent, which is enough to play and score a real game. That split is a good lesson: get the rules right in a small, tested engine, and you can build stronger AI on top of it later.
 
 ### Parallel Playouts with Domains
 
-One way to grow that intelligence starts with **playouts**. A playout plays a game from some position to the end with a fast, light policy like our agent, and records who won. One playout says little. Thousands of them, averaged, give a usable estimate of how good a position is, and that estimate is the core of Monte Carlo tree search, the method behind the strongest Go programs before deep learning.
+One way to build stronger AI starts with **playouts**. A playout plays a game from some position to the end with a fast, light policy like our agent, and records who won. One playout says little. Thousands of them, averaged, give a usable estimate of how good a position is, and that estimate is the core of Monte Carlo tree search, the method behind the strongest Go programs before deep learning.
 
 Playouts also suit parallel hardware well. Each game is independent, and because our boards are persistent, two games never touch the same memory. OCaml 5 can run them truly in parallel with **domains**. A domain is an OCaml thread of execution that runs on its own CPU core with its own minor heap. `Domain.spawn f` starts `f` on a new domain and returns a handle, and `Domain.join` waits for it and returns `f`'s result.
 

@@ -25,7 +25,12 @@ module State (S : sig type t end) = struct
 
   let eval_state f s = fst (run_state f s)
   let exec_state f s = snd (run_state f s)
-  let map_state g f s = g (run_state f s)
+
+  let map_state g f () =
+    let s0 = get () in
+    let a, s1 = g (run_state f s0) in
+    put s1;
+    a
 end
 
 module IntState = State (struct type t = int end)
@@ -48,7 +53,7 @@ let count_long_words words =
 let () =
   let pr (a, b) = Printf.printf "(%d,%d)\n" a b in
   pr (run_state increment_state 1);
-  pr (map_state bump_vals increment_state 1);
+  pr (run_state (map_state bump_vals increment_state) 1);
   Printf.printf "%d\n" (eval_state increment_state 1);
   Printf.printf "%d\n" (exec_state increment_state 1);
   Printf.printf "long words: %d\n"

@@ -1,12 +1,3 @@
-let contains s sub =
-  let len = String.length sub in
-  let rec search i =
-    if i + len > String.length s then false
-    else if String.sub s i len = sub then true
-    else search (i + 1)
-  in
-  search 0
-
 let decode_response () =
   let json_str = {|
 {
@@ -47,26 +38,51 @@ let decode_error () =
     Alcotest.(check string) "error msg" "model not found" e.Ollama.err_msg
   | Error e -> Alcotest.fail ("Failed to decode: " ^ e)
 
+let decode_malformed_response () =
+  let missing_field = Yojson.Safe.from_string {|{"model":"x"}|} in
+  (match Ollama.response_of_yojson missing_field with
+   | Ok _ -> Alcotest.fail "expected Error for missing fields"
+   | Error _ -> ());
+  let wrong_type =
+    Yojson.Safe.from_string
+      {|{"model":"x","created_at":"","response":"","done":"yes"}|}
+  in
+  (match Ollama.response_of_yojson wrong_type with
+   | Ok _ -> Alcotest.fail "expected Error for non-bool done"
+   | Error _ -> ());
+  let non_object = Yojson.Safe.from_string {|[1, 2, 3]|} in
+  match Ollama.response_of_yojson non_object with
+  | Ok _ -> Alcotest.fail "expected Error for non-object JSON"
+  | Error _ -> ()
+
+let decode_malformed_error () =
+  let json = Yojson.Safe.from_string {|{"error": 42}|} in
+  match Ollama.error_of_yojson json with
+  | Ok _ -> Alcotest.fail "expected Error for non-string error field"
+  | Error _ -> ()
+
 let encode_request () =
+  let open Yojson.Safe.Util in
   let req = Ollama.{ model = "qwen3"; prompt = "Hi"; stream = false } in
   let json = Ollama.request_to_yojson req in
-  let json_str = Yojson.Safe.to_string ~std:true json in
-  Alcotest.(check bool) "has model field" (contains json_str "\"model\"") true;
-  Alcotest.(check bool) "has prompt field" (contains json_str "\"prompt\"") true;
-  Alcotest.(check bool) "has stream field" (contains json_str "\"stream\"") true
+  Alcotest.(check string) "model" "qwen3" (json |> member "model" |> to_string);
+  Alcotest.(check string) "prompt" "Hi" (json |> member "prompt" |> to_string);
+  Alcotest.(check bool) "stream" false (json |> member "stream" |> to_bool)
 
 let encode_request_with_text () =
+  let open Yojson.Safe.Util in
   let req = Ollama.{ model = "m"; prompt = "Hello"; stream = true } in
   let json = Ollama.request_to_yojson req in
-  let json_str = Yojson.Safe.to_string ~std:true json in
-  Alcotest.(check bool) "contains user text"
-    (contains json_str "Hello") true
+  Alcotest.(check string) "prompt" "Hello" (json |> member "prompt" |> to_string);
+  Alcotest.(check bool) "stream" true (json |> member "stream" |> to_bool)
 
 let tests =
   [ "decode complete OllamaResponse", `Quick, decode_response
   ; "decode OllamaResponse with done_reason", `Quick,
     decode_response_with_done_reason
   ; "decode OllamaError", `Quick, decode_error
+  ; "reject malformed OllamaResponse", `Quick, decode_malformed_response
+  ; "reject malformed OllamaError", `Quick, decode_malformed_error
   ; "encode OllamaRequest with correct field names", `Quick, encode_request
   ; "encode request containing user text", `Quick, encode_request_with_text
   ]

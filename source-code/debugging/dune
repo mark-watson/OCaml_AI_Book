@@ -1,2 +1,6 @@
 (executable
  (name trace_timer))
+
+(rule
+ (alias runtest)
+ (action (run ./trace_timer.exe)))

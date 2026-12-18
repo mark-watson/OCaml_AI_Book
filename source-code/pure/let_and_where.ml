@@ -1,12 +1,10 @@
-(* let bindings and list comprehensions.
-   OCaml has no where clause, so we use let ... in for local bindings. *)
+(* Local let ... in bindings and list initialization. *)
 
 let funny_summation w x y z =
   let bob = w + x in
   let sally = y + z in
   bob + sally
 
-(* Haskell: [(a,b) | a <- [0..5], let b = 10 * a] *)
 let test_let_comprehension =
   List.init 6 (fun a -> (a, 10 * a))
 

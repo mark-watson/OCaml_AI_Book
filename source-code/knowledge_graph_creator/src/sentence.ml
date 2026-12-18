@@ -1,10 +1,7 @@
-(* Sentence segmentation, ported from the Haskell Sentence module (derived from
-   Eric Kow's fullstop package). It splits on . ? ! but rejoins chunks split by
-   abbreviations, titles, initials, and decimal numbers. *)
+(* Sentence segmentation: splits on . ? ! and rejoins chunks split by
+   abbreviations, initials, and decimal numbers. *)
 
 open Nlp_utils
-
-let titles = [ "Mr."; "Mrs."; "Dr."; "St." ]
 
 let abbreviations =
   [ "A."; "Adj."; "Adm."; "Adv."; "Asst."; "B."; "Bart."; "Bldg."; "Brig.";
@@ -72,19 +69,18 @@ let ends_with_digit x =
 let squish_by eq = function
   | [] -> []
   | x0 :: xs ->
-    let assemble acc x0 = List.rev (x0 :: acc) in
-    let rec helper acc x0 = function
-      | [] -> [ assemble acc x0 ]
+    let finish group last = String.concat "" (List.rev (last :: group)) in
+    let rec helper res group x0 = function
+      | [] -> List.rev (finish group x0 :: res)
       | x1 :: rest ->
-        if eq x0 x1 then helper (x0 :: acc) x1 rest
-        else assemble acc x0 :: helper [] x1 rest
+        if eq x0 x1 then helper res (x0 :: group) x1 rest
+        else helper (finish group x0 :: res) [] x1 rest
     in
-    List.map (String.concat "") (helper [] x0 xs)
+    helper [] [] x0 xs
 
 let squish lst =
   lst
   |> squish_by (fun x y -> ends_with_digit x && starts_with_digit y)
-  |> squish_by (fun x _ -> ends_with_any x titles)
   |> squish_by (fun x _ -> looks_like_initial (ltrim x))
   |> squish_by (fun _ y -> not (starts_with_space y))
   |> squish_by (fun x _ -> ends_with_any x abbreviations)

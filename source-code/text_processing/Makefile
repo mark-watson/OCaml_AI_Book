@@ -9,4 +9,5 @@ check:
 	dune build
 
 test: check
+	dune runtest
 	@set -e; for exe in $(EXES); do echo "--- $$exe ---"; dune exec ./$$exe.exe; done

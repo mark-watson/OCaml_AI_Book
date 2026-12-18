@@ -1,6 +1,5 @@
-(* Generated from the Haskell LexiconData.hs POS lexicon.
-   Stored as one tab separated "word<TAB>tag" record per line and
-   parsed into a hash table at startup by fasttag.ml. *)
+(* Embedded POS lexicon stored as one tab-separated "word<TAB>tag" record
+   per line and lazily indexed into a hash table by fasttag.ml. *)
 
 let data = {lexicon|!	!
 #	#

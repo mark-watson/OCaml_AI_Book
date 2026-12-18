@@ -4,21 +4,27 @@ This chapter moves from a single program to programs that talk to each other. It
 
 ## A TCP Server and Client
 
-The server in `server.ml` reverses every chunk of bytes a client sends. It uses `Lwt_unix`, which is the standard Unix socket calls in Lwt form, so `recv` and `send` map straight onto the system calls. First, the per-connection loop:
+The server in `server.ml` reverses every chunk of bytes a client sends. Both programs share socket helpers in `protocol.ml`: `reverse_bytes`, `send_all` (which retries `Lwt_unix.send` until every byte is written), and `recv_exact` (which loops on `Lwt_unix.recv` until the expected byte count arrives or the peer closes the connection). Using `Lwt_unix` maps `recv` and `send` straight onto Unix socket calls. First, the per-connection loop in `server.ml`:
 
 ```ocaml
-let rec reverse_loop sock =
+let reverse_loop sock =
   let buf = Bytes.create 4096 in
-  let* n = Lwt_unix.recv sock buf 0 4096 [] in
-  if n = 0 then Lwt.return_unit
-  else
-    let* _ = Lwt_unix.send sock (reverse_bytes buf n) 0 n [] in
-    reverse_loop sock
+  let rec loop () =
+    let* n = Lwt_unix.recv sock buf 0 4096 [] in
+    if n = 0 then Lwt.return_unit
+    else
+      let reversed = Protocol.reverse_bytes buf n in
+      let* () = Protocol.send_all sock reversed 0 n in
+      loop ()
+  in
+  loop ()
 ```
 
-`Lwt_unix.recv` reads up to 4096 bytes into a buffer and returns how many it got. A count of zero means the client closed the connection, so the loop ends. Otherwise it sends back the reversed bytes and loops. The setup opens a socket, allows address reuse, binds to the loopback address, and accepts connections in a loop:
+`reverse_loop` allocates one 4096-byte buffer and reuses it across reads. `Lwt_unix.recv` returns the byte count read; zero means the client closed the connection, so the loop ends. Otherwise it reverses the bytes and calls `Protocol.send_all` so partial writes never truncate a reply. Both `server.ml` and `client.ml` ignore `SIGPIPE` (`Sys.set_signal Sys.sigpipe Sys.Signal_ignore`) so writing to a closed peer raises a normal error instead of killing the process. The server opens a socket, allows address reuse, binds to loopback, and accepts connections in a loop:
 
 ```ocaml
+Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+...
 let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
 Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
 let addr = Unix.(ADDR_INET (inet_addr_loopback, 3000)) in
@@ -27,29 +33,40 @@ Lwt_unix.listen sock 10;
 ...
 let rec accept_loop () =
   let* client, caddr = Lwt_unix.accept sock in
-  Printf.printf "Connection from %s\n%!" (string_of_addr caddr);
+  let peer = string_of_addr caddr in
+  Printf.printf "Connection from %s\n%!" peer;
   Lwt.async (fun () ->
-      Lwt.finalize
-        (fun () -> reverse_loop client)
-        (fun () -> Lwt_unix.close client));
+      Lwt.catch
+        (fun () ->
+          Lwt.finalize
+            (fun () -> reverse_loop client)
+            (fun () -> Lwt_unix.close client))
+        (fun exn ->
+          Printf.eprintf "Client %s error: %s\n%!" peer
+            (Printexc.to_string exn);
+          Lwt.return_unit));
   accept_loop ()
 ```
 
-Two Lwt functions handle concurrency. `Lwt.async` starts a lightweight thread for each client and moves on, so one slow client never blocks the accept loop. `Lwt.finalize` runs its second function no matter how the first ends, so the client socket always closes. Binding to `inet_addr_loopback` keeps the server on `127.0.0.1`, not exposed to the network.
+`Lwt.async` starts a lightweight thread for each client so one slow client never blocks the accept loop. `Lwt.finalize` closes the client socket no matter how `reverse_loop` ends, and `Lwt.catch` logs any per-client error. Binding to `inet_addr_loopback` keeps the server on `127.0.0.1`, not exposed to the network.
 
-The client in `client.ml` is the mirror image: connect, send a message, print the reply:
+The client in `client.ml` connects, sends a message with `Protocol.send_all`, reads the full reply with `Protocol.recv_exact`, and closes the socket in `Lwt.finalize`:
 
 ```ocaml
 let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-let addr = Unix.(ADDR_INET (inet_addr_loopback, 3000)) in
-let* () = Lwt_unix.connect sock addr in
-print_endline "Connection established to 127.0.0.1:3000";
-let msg = Bytes.of_string "test123" in
-let* _ = Lwt_unix.send sock msg 0 (Bytes.length msg) [] in
-let buf = Bytes.create 100 in
-let* n = Lwt_unix.recv sock buf 0 100 [] in
-...
-Printf.printf "Response: %s\n" (Bytes.sub_string buf 0 n);
+Lwt.finalize
+  (fun () ->
+    let addr = Unix.(ADDR_INET (inet_addr_loopback, 3000)) in
+    let* () = Lwt_unix.connect sock addr in
+    print_endline "Connection established to 127.0.0.1:3000";
+    let msg = Bytes.of_string "test123" in
+    let len = Bytes.length msg in
+    let* () = Protocol.send_all sock msg 0 len in
+    let* reply = Protocol.recv_exact sock len in
+    if reply = "" then print_endline "No response from server"
+    else Printf.printf "Response: %s\n" reply;
+    Lwt.return_true)
+  (fun () -> Lwt_unix.close sock)
 ```
 
 Run the server in one terminal and the client in another:
@@ -78,24 +95,31 @@ type app = { handlers : (string, Yojson.Safe.t -> Yojson.Safe.t) Hashtbl.t }
 let create () = { handlers = Hashtbl.create 16 }
 let register app command handler = Hashtbl.replace app.handlers command handler
 
-let dispatch app command payload =
+let dispatch_with_status app command payload =
   match Hashtbl.find_opt app.handlers command with
   | Some h -> (
-    try h payload
-    with e -> `Assoc [ ("error", `String (Printexc.to_string e)) ])
-  | None -> `Assoc [ ("error", `String ("Unknown command: " ^ command)) ]
+      try (`OK, h payload)
+      with e ->
+        ( `Internal_Server_Error,
+          `Assoc [ ("error", `String (Printexc.to_string e)) ] ))
+  | None ->
+      ( `Not_Found,
+        `Assoc [ ("error", `String ("Unknown command: " ^ command)) ] )
+
+let dispatch app command payload =
+  snd (dispatch_with_status app command payload)
 ```
 
-`register` adds a handler under a command name. `dispatch` looks one up and runs it, turning an unknown command or a thrown exception into a JSON error object, so a bad request never crashes the server. The browser shim, served at `/bridge.js`, gives the page one function that POSTs to `/bridge/<command>`:
+`register` adds a handler under a command name. `dispatch_with_status` looks one up, runs it, and returns both an HTTP status and a JSON object: `` `OK `` on success, `` `Not_Found `` for an unknown command, and `` `Internal_Server_Error `` if a handler raises. `dispatch` returns just the JSON payload for callers that do not need the status. The browser shim, served at `/bridge.js`, exposes `window.webview.invoke` to POST to `/bridge/<command>`:
 
 ```ocaml
 let bridge_js =
-  {js|window.webkit_haskell = {
+  {js|window.webview = {
   invoke: async function (command, payload) {
-    const r = await fetch('/bridge/' + command, {
+    const r = await fetch('/bridge/' + encodeURIComponent(command), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {})
+      body: JSON.stringify(payload === undefined ? {} : payload)
     });
     return await r.json();
   }
@@ -103,7 +127,7 @@ let bridge_js =
 |js}
 ```
 
-The router wires three routes: the page, the bridge script, and the POST endpoint that dispatches to a handler:
+The router wires three routes: the page, the bridge script, and the POST endpoint. Before dispatching, the POST handler checks the `Origin` header, requires `Content-Type: application/json`, and rejects malformed JSON with 400:
 
 ```ocaml
 let run ?(port = 8080) app ~page =
@@ -116,14 +140,33 @@ let run ?(port = 8080) app ~page =
                ~headers:[ ("Content-Type", "application/javascript") ]
                bridge_js);
          Dream.post "/bridge/:command" (fun req ->
-             let command = Dream.param req "command" in
-             let* body = Dream.body req in
-             let payload = try Yojson.Safe.from_string body with _ -> `Null in
-             Dream.json (Yojson.Safe.to_string (dispatch app command payload)))
+             if not (is_allowed_origin ~port req) then
+               Dream.json ~status:`Forbidden
+                 (Yojson.Safe.to_string
+                    (`Assoc [ ("error", `String "Invalid Origin") ]))
+             else if not (is_json_content_type req) then
+               Dream.json ~status:`Bad_Request
+                 (Yojson.Safe.to_string
+                    (`Assoc
+                      [ ( "error",
+                          `String "Content-Type must be application/json" ) ]))
+             else
+               let command = Dream.param req "command" in
+               let* body = Dream.body req in
+               match Yojson.Safe.from_string body with
+               | payload ->
+                   let status, json =
+                     dispatch_with_status app command payload
+                   in
+                   Dream.json ~status (Yojson.Safe.to_string json)
+               | exception Yojson.Json_error msg ->
+                   Dream.json ~status:`Bad_Request
+                     (Yojson.Safe.to_string
+                        (`Assoc [ ("error", `String ("Invalid JSON: " ^ msg)) ])))
        ]
 ```
 
-The route `/bridge/:command` has a path parameter, read with `Dream.param req "command"`. The handler reads the request body, parses it as JSON, and returns the dispatch result as JSON. The `@@` operators chain the pipeline: run wraps logger wraps router.
+The route `/bridge/:command` reads the path parameter with `Dream.param req "command"`. Checking `Origin` and `Content-Type` blocks cross-site POST requests to the local server. The `@@` operators chain the pipeline: `Dream.run` wraps `Dream.logger`, which wraps `Dream.router`.
 
 The counter app in `bin/counter.ml` supplies the page and the handlers. It keeps the count in a mutable `ref` and registers one handler per button:
 
@@ -138,7 +181,7 @@ Webview.register app "get-count" (fun _ -> counted ());
 Webview.register app "get-system-info" (fun _ -> ...);
 ```
 
-Each handler updates the count and returns it as JSON. The page's JavaScript calls `window.webkit_haskell.invoke('increment', {})` when you click a button, and updates the display with the returned count. Run it and open the printed URL:
+Each handler updates the count and returns it as JSON. The page's JavaScript calls `window.webview.invoke('increment', {})` when you click a button and writes the returned count to `display.textContent` (and system info with `createTextNode` and `replaceChildren`), avoiding `innerHTML`. Run it and open the printed URL:
 
 ```bash
 cd source-code/webview
@@ -164,50 +207,90 @@ let gemini_request prompt =
 
 let text_of_json json =
   let open Yojson.Safe.Util in
-  match json |> member "candidates" |> to_list with
-  | candidate :: _ -> (
-    match candidate |> member "content" |> member "parts" |> to_list with
-    | part :: _ -> Ok (part |> member "text" |> to_string)
-    | [] -> Error "No content in response")
-  | [] -> Error "No candidates in response"
-  | exception _ -> Error "Failed to parse Gemini response"
+  try
+    match json |> member "candidates" |> to_list with
+    | candidate :: _ -> (
+        let parts =
+          candidate |> member "content" |> member "parts" |> to_list
+        in
+        let texts =
+          List.filter_map
+            (fun part -> part |> member "text" |> to_string_option)
+            parts
+        in
+        match texts with
+        | [] -> Error "No content in response"
+        | _ -> Ok (String.concat "" texts))
+    | [] -> Error "No candidates in response"
+  with Type_error (msg, _) ->
+    Error ("Failed to parse Gemini response: " ^ msg)
 ```
 
-`text_of_json` returns a `result`, and its final `exception _` case turns a malformed response into an `Error` rather than a crash. The codec also names the model once, `let default_model = "gemini-3.5-flash"`, and `endpoint_for` builds the request URL from it, so the server's `endpoint` is `Chat.endpoint_for Chat.default_model`. The server posts the request to Gemini and returns the reply as JSON:
+`text_of_json` collects all text parts from the first candidate, joins them, and returns a `result`. Catching `Type_error` turns a malformed response into an `Error` instead of a crash. The codec also validates the browser's POST body with `prompt_of_body`, which returns `(string, string) result` and rejects missing, empty, or malformed JSON prompts. It sets `let default_model = "gemini-2.5-flash"`, reads `GEMINI_MODEL` via `model_from_env ()` when set, and builds the URL with `endpoint_for`.
+
+The server posts the request to Gemini with a 30-second timeout via `Lwt.pick` and checks both the HTTP status and JSON syntax:
 
 ```ocaml
-let call_gemini ~api_key prompt =
+let call_gemini ~endpoint ~api_key prompt =
   let body = Yojson.Safe.to_string (Chat.gemini_request prompt) in
   let headers =
     Cohttp.Header.of_list
       [ ("Content-Type", "application/json"); ("x-goog-api-key", api_key) ]
   in
-  Lwt.catch
-    (fun () ->
-      let* resp, rbody =
-        Cohttp_lwt_unix.Client.post ~headers
-          ~body:(Cohttp_lwt.Body.of_string body)
-          (Uri.of_string endpoint)
-      in
-      let* s = Cohttp_lwt.Body.to_string rbody in
-      let code = Cohttp.Code.code_of_status (Cohttp.Response.status resp) in
-      if code = 200 then Lwt.return (Chat.text_of_json (Yojson.Safe.from_string s))
-      else Lwt.return (Error (Printf.sprintf "API request failed with status %d" code)))
-    (fun exn -> Lwt.return (Error ("Network error: " ^ Printexc.to_string exn)))
+  let http_call () =
+    let* resp, rbody =
+      Cohttp_lwt_unix.Client.post ~headers
+        ~body:(Cohttp_lwt.Body.of_string body)
+        (Uri.of_string endpoint)
+    in
+    let* s = Cohttp_lwt.Body.to_string rbody in
+    let code = Cohttp.Code.code_of_status (Cohttp.Response.status resp) in
+    Lwt.return (Ok (code, s))
+  in
+  let timeout_task () =
+    let* () = Lwt_unix.sleep request_timeout_s in
+    Lwt.return
+      (Error
+         (Printf.sprintf "Request timed out after %.0f seconds"
+            request_timeout_s))
+  in
+  let* net_res =
+    Lwt.catch
+      (fun () -> Lwt.pick [ http_call (); timeout_task () ])
+      (fun exn -> Lwt.return (Error ("Network error: " ^ Printexc.to_string exn)))
+  in
+  match net_res with
+  | Error _ as err -> Lwt.return err
+  | Ok (code, s) ->
+      if Cohttp.Code.is_success code then
+        match Yojson.Safe.from_string s with
+        | json -> Lwt.return (Chat.text_of_json json)
+        | exception Yojson.Json_error msg ->
+            Lwt.return (Error ("Invalid JSON from Gemini API: " ^ msg))
+      else
+        Lwt.return
+          (Error (Printf.sprintf "API request failed with status %d: %s" code s))
 ```
 
-The main function reads the API key from the environment, exits with a clear message if it is missing, and otherwise starts a Dream server with two routes: the page, and a `/chat` POST that calls Gemini and returns the text:
+The main function reads `GOOGLE_API_KEY` from the environment, exits with a clear message if it is missing or empty, and otherwise builds `endpoint` from `Chat.model_from_env ()`. The `/chat` route uses `require_same_origin_json` to verify `Origin` and `Content-Type: application/json`, validates the body with `Chat.prompt_of_body`, and returns the reply or an error status:
 
 ```ocaml
-Dream.post "/chat" (fun request ->
-    let* body = Dream.body request in
-    let* result = call_gemini ~api_key (Chat.prompt_of_body body) in
-    match result with
-    | Ok text ->
-      Dream.json (Yojson.Safe.to_string (`Assoc [ ("text", `String text) ]))
-    | Error e ->
-      Dream.json ~status:`Internal_Server_Error
-        (Yojson.Safe.to_string (`Assoc [ ("error", `String e) ])))
+Dream.post "/chat"
+  (require_same_origin_json (fun request ->
+       let* body = Dream.body request in
+       match Chat.prompt_of_body body with
+       | Error msg ->
+           Dream.json ~status:`Bad_Request
+             (Yojson.Safe.to_string (`Assoc [ ("error", `String msg) ]))
+       | Ok prompt -> (
+           let* result = call_gemini ~endpoint ~api_key prompt in
+           match result with
+           | Ok text ->
+               Dream.json
+                 (Yojson.Safe.to_string (`Assoc [ ("text", `String text) ]))
+           | Error e ->
+               Dream.json ~status:`Internal_Server_Error
+                 (Yojson.Safe.to_string (`Assoc [ ("error", `String e) ])))))
 ```
 
 Set the key and run it:

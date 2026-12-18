@@ -1,3 +1,19 @@
-(executables
- (names clean_text test_csv test_json)
- (libraries csv yojson))
+(executable
+ (name clean_text)
+ (modules clean_text))
+
+(executable
+ (name test_csv)
+ (modules test_csv)
+ (libraries csv))
+
+(executable
+ (name test_json)
+ (modules test_json)
+ (libraries yojson))
+
+(test
+ (name test_text_processing)
+ (modules test_text_processing)
+ (deps clean_text.exe test_csv.exe test_json.exe test.csv)
+ (libraries unix))

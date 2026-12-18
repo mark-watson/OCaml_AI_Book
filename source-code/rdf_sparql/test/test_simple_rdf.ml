@@ -1,4 +1,4 @@
-(* Alcotest port of the original HSpec suite. *)
+(* Unit tests for the in-memory RDF store and SPARQL query engine. *)
 
 open Simple_rdf
 
@@ -25,7 +25,10 @@ let test_graph =
 let test_format_node () =
   Alcotest.(check string) "IRI" "<http://example.org>" (format_node (IRI "http://example.org"));
   Alcotest.(check string) "Lit" "\"hello\"" (format_node (Lit "hello"));
-  Alcotest.(check string) "BNode" "_:b42" (format_node (BNode 42))
+  Alcotest.(check string) "Lit escaped" "\"a\\\"b\\\\c\\nd\""
+    (format_node (Lit "a\"b\\c\nd"));
+  Alcotest.(check string) "BNode" "_:b42" (format_node (BNode 42));
+  Alcotest.(check string) "None" "UNBOUND" (format_node_opt None)
 
 let test_match_node () =
   Alcotest.check bindings_opt "QTerm equal" (Some [])
@@ -60,7 +63,7 @@ let test_evaluate_patterns () =
     (List.length (evaluate_patterns test_graph []));
   let pats = [ TP (QVar "s", QTerm (iri "likes"), QVar "o") ] in
   Alcotest.(check int) "five subjects that like someone" 5
-    (List.length (evaluate_patterns test_graph (List.rev pats)))
+    (List.length (evaluate_patterns test_graph pats))
 
 let test_run_query () =
   let q1 =
@@ -68,23 +71,26 @@ let test_run_query () =
   in
   let r1 = run_query test_graph q1 in
   Alcotest.(check int) "likes pairs count" 5 (List.length r1);
-  Alcotest.(check bool) "Alice likes Bob" true (List.mem [ iri "Alice"; iri "Bob" ] r1);
-  Alcotest.(check bool) "Bob likes Alice" true (List.mem [ iri "Bob"; iri "Alice" ] r1);
+  Alcotest.(check bool) "Alice likes Bob" true
+    (List.mem [ Some (iri "Alice"); Some (iri "Bob") ] r1);
+  Alcotest.(check bool) "Bob likes Alice" true
+    (List.mem [ Some (iri "Bob"); Some (iri "Alice") ] r1);
 
   let q2 =
     { vars = [ "who" ]; where_clause = [ TP (QVar "who", QTerm (iri "likes"), QTerm (iri "Bob")) ] }
   in
   let r2 = run_query test_graph q2 in
   Alcotest.(check int) "who likes Bob count" 2 (List.length r2);
-  Alcotest.(check bool) "Alice" true (List.mem [ iri "Alice" ] r2);
-  Alcotest.(check bool) "Charlie" true (List.mem [ iri "Charlie" ] r2);
+  Alcotest.(check bool) "Alice" true (List.mem [ Some (iri "Alice") ] r2);
+  Alcotest.(check bool) "Charlie" true (List.mem [ Some (iri "Charlie") ] r2);
 
   let q3 =
     { vars = [ "who"; "age" ]; where_clause = [ TP (QVar "who", QTerm (iri "age"), QVar "age") ] }
   in
   let r3 = run_query test_graph q3 in
   Alcotest.(check int) "ages count" 2 (List.length r3);
-  Alcotest.(check bool) "Alice 25" true (List.mem [ iri "Alice"; lit "25" ] r3);
+  Alcotest.(check bool) "Alice 25" true
+    (List.mem [ Some (iri "Alice"); Some (lit "25") ] r3);
 
   let q4 =
     {
@@ -102,7 +108,40 @@ let test_run_query () =
   let q5 =
     { vars = [ "x" ]; where_clause = [ TP (QVar "x", QTerm (iri "hates"), QVar "y") ] }
   in
-  Alcotest.(check int) "no matches" 0 (List.length (run_query test_graph q5))
+  Alcotest.(check int) "no matches" 0 (List.length (run_query test_graph q5));
+
+  let q6 =
+    {
+      vars = [ "who"; "unbound_var" ];
+      where_clause = [ TP (QVar "who", QTerm (iri "likes"), QTerm (iri "Bob")) ];
+    }
+  in
+  let r6 = run_query test_graph q6 in
+  Alcotest.(check bool) "unbound projects to None" true
+    (List.mem [ Some (iri "Alice"); None ] r6)
+
+let test_parse_query () =
+  (match parse_query "select ?first_name ?o where { ?first_name likes \"hello \\\"world\\\"\\\\n\" . ?first_name <age> ?o }" with
+   | Error e -> Alcotest.fail ("unexpected parse error: " ^ e)
+   | Ok q ->
+     Alcotest.(check (list string)) "vars with underscore" [ "first_name"; "o" ] q.vars;
+     Alcotest.(check int) "two patterns" 2 (List.length q.where_clause);
+     match q.where_clause with
+     | TP (QVar "first_name", QTerm (IRI "likes"), QTerm (Lit s)) :: _ ->
+       Alcotest.(check string) "unescaped literal" "hello \"world\"\\n" s
+     | _ -> Alcotest.fail "unexpected first pattern");
+  (match parse_query "SELECTx ?s WHERE { ?s likes ?o }" with
+   | Ok _ -> Alcotest.fail "expected error for keyword without word boundary"
+   | Error _ -> ());
+  (match parse_query "SELECT WHERE { ?s likes ?o }" with
+   | Ok _ -> Alcotest.fail "expected error for empty SELECT variable list"
+   | Error _ -> ());
+  (match parse_query "SELECT ?s WHERE { ?s likes ?o } trailing" with
+   | Ok _ -> Alcotest.fail "expected error for trailing tokens"
+   | Error _ -> ());
+  match parse_query "SELECT ?s WHERE { ?s likes \"unterminated }" with
+  | Ok _ -> Alcotest.fail "expected error for unterminated literal"
+  | Error _ -> ()
 
 let () =
   Alcotest.run "SimpleRDF"
@@ -112,4 +151,5 @@ let () =
       ("matchTriple", [ Alcotest.test_case "match_triple" `Quick test_match_triple ]);
       ("evaluatePatterns", [ Alcotest.test_case "eval" `Quick test_evaluate_patterns ]);
       ("runQuery", [ Alcotest.test_case "run_query" `Quick test_run_query ]);
+      ("parseQuery", [ Alcotest.test_case "parse_query" `Quick test_parse_query ]);
     ]

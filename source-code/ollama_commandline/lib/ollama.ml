@@ -30,15 +30,11 @@ let response_of_yojson json =
     let c = json |> member "created_at" |> to_string in
     let r = json |> member "response" |> to_string in
     let d = json |> member "done" |> to_bool in
-    let dr =
-      match json |> member "done_reason" with
-      | `Null -> None
-      | v -> Some (to_string v)
-    in
+    let dr = json |> member "done_reason" |> to_string_option in
     Ok { resp_model = m; resp_created_at = c; resp_response = r
        ; resp_done = d; resp_done_reason = dr }
   with
-  | _ -> Error "failed to parse OllamaResponse"
+  | Type_error (msg, _) -> Error ("failed to parse OllamaResponse: " ^ msg)
 
 let error_of_yojson json =
   let open Yojson.Safe.Util in
@@ -46,4 +42,4 @@ let error_of_yojson json =
     let m = json |> member "error" |> to_string in
     Ok { err_msg = m }
   with
-  | _ -> Error "failed to parse OllamaError"
+  | Type_error (msg, _) -> Error ("failed to parse OllamaError: " ^ msg)

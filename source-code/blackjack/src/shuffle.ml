@@ -1,5 +1,4 @@
-(* Fisher-Yates shuffle, the OCaml stand-in for the Haskell RandomizedList
-   module. Seed the generator once (Random.self_init) in the program. *)
+(* Fisher-Yates shuffle. Seed the generator once (Random.self_init) in the program. *)
 
 let shuffle lst =
   let a = Array.of_list lst in

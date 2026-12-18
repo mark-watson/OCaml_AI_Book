@@ -1,3 +1,14 @@
+(library
+ (name protocol)
+ (modules protocol)
+ (libraries lwt.unix))
+
 (executables
  (names server client)
- (libraries lwt.unix))
+ (modules server client)
+ (libraries lwt.unix protocol))
+
+(test
+ (name test_client_server)
+ (modules test_client_server)
+ (libraries lwt.unix protocol))

@@ -1,4 +1,4 @@
-(* match expression, the OCaml form of Haskell case *)
+(* Pattern matching with match *)
 
 let number_opinion n =
   match n with

@@ -16,7 +16,7 @@ let integrate_term t =
 
 let integrate p =
   let new_terms = List.map integrate_term p.poly_terms in
-  if new_terms = [] then zero_polynomial p.poly_variable
+  if new_terms = [] then { p with poly_terms = [] }
   else make_polynomial p.poly_variable new_terms p.poly_domain
 
 let resolve_bound_to_float = function

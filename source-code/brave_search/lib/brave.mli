@@ -7,6 +7,6 @@ type web_result = {
   description : string option;
 }
 
-val web_result_of_json : Yojson.Safe.t -> web_result
+val web_result_of_json : Yojson.Safe.t -> (web_result, string) result
 val format_result : web_result -> string
-val suggestions_of_json : Yojson.Safe.t -> string list
+val suggestions_of_json : Yojson.Safe.t -> (string list, string) result

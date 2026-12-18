@@ -1,4 +1,16 @@
+(library
+ (name util)
+ (wrapped false)
+ (modules util))
+
 (executables
  (names command_line1 command_line2 game_loop1 game_loop2 read_text_file
         read_text_file_error_handling)
- (libraries unix))
+ (modules command_line1 command_line2 game_loop1 game_loop2 read_text_file
+          read_text_file_error_handling)
+ (libraries util unix))
+
+(test
+ (name test_command_line_app)
+ (modules test_command_line_app)
+ (libraries util))

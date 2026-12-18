@@ -1,33 +1,35 @@
 (* A light Go agent: play a legal move, preferring captures, and never fill your
-   own eyes (so groups stay alive and self-play terminates). The Haskell program
-   had a much larger AI stack (MCTS, joseki, strategic and tactical evaluation);
-   this captures the playable core. *)
+   own eyes so groups stay alive and self-play terminates. *)
 
 open Board
 
-let total_captures b = fst b.captures + snd b.captures
+let total_captures b =
+  let bc, wc = captures b in
+  bc + wc
 
-let choose_move b =
-  let n = b.sz * b.sz in
+let choose_move_and_board b =
+  let sz = board_size b in
+  let n = sz * sz in
+  let color = to_move b in
   let candidates =
-    List.filter
+    List.filter_map
       (fun i ->
-        b.grid.(i) = 0
-        && (not (is_own_eye b i b.to_move))
-        && try_play_idx b i <> None)
+        if stone_at b i = Empty && not (is_own_eye b i color) then
+          match try_play_idx b i with
+          | Some b' -> Some (i, b')
+          | None -> None
+        else None)
       (List.init n Fun.id)
   in
   match candidates with
-  | [] -> Pass
+  | [] -> (Pass, pass_move b)
   | _ ->
+    let base_caps = total_captures b in
     let capturing =
-      List.filter
-        (fun i ->
-          match try_play_idx b i with
-          | Some b' -> total_captures b' > total_captures b
-          | None -> false)
-        candidates
+      List.filter (fun (_, b') -> total_captures b' > base_caps) candidates
     in
-    let pick lst = List.nth lst (Random.int (List.length lst)) in
-    let i = match capturing with [] -> pick candidates | _ -> pick capturing in
-    Play (row_of b i, col_of b i)
+    let pool = match capturing with [] -> candidates | _ -> capturing in
+    let i, b' = List.nth pool (Random.int (List.length pool)) in
+    (Play (row_of b i, col_of b i), b')
+
+let choose_move b = fst (choose_move_and_board b)

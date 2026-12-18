@@ -1,6 +1,6 @@
 # Neural Networks from Scratch
 
-The other AI chapters in this book use rules, lexicons, search, and hosted models. This chapter trains a neural network. It builds a multilayer perceptron, the basic network type of deep learning, with nothing but OCaml's standard library and float arrays. There is no matrix library and no automatic differentiation: every step of training fits in 140 lines. The code is in `source-code/neural_network/`.
+The other AI chapters in this book use rules, lexicons, search, and hosted models. This chapter trains a neural network. It builds a multilayer perceptron, the basic network type of deep learning, with nothing but OCaml's standard library and float arrays. There is no matrix library and no automatic differentiation: every step of training fits in under 180 lines. The code is in `source-code/neural_network/`.
 
 Libraries such as Owl and ocaml-torch do this faster and scale to large models. For learning how a network trains, a small version you can read line by line works better, and it uses the same build-it-yourself approach as the RDF store and the knowledge graph builder earlier in the book.
 
@@ -16,10 +16,14 @@ type t = layer array
 
 `w.(j).(i)` is the weight from input `i` to unit `j`, and `b.(j)` is unit `j`'s bias. The weights and biases are the network's parameters, the numbers that training adjusts. The arrays are mutable, so training updates them in place.
 
-`create` takes a list of layer sizes. `create [2; 8; 1]` builds a network with 2 inputs, a hidden layer of 8 units, and 1 output:
+`create` takes a list of layer sizes. `create [2; 8; 1]` builds a network with 2 inputs, a hidden layer of 8 units, and 1 output. It rejects lists with fewer than two sizes or any non-positive size with `Invalid_argument`:
 
 ```ocaml
 let create ?(seed = 42) sizes =
+  if List.length sizes < 2 then
+    invalid_arg "Mlp.create: need input and output sizes";
+  if not (List.for_all (fun s -> s > 0) sizes) then
+    invalid_arg "Mlp.create: all layer sizes must be positive";
   let rng = Random.State.make [| seed |] in
   let layer n_in n_out =
     let limit = sqrt (6. /. float_of_int (n_in + n_out)) in
@@ -35,12 +39,23 @@ The weights start as small random numbers. If every weight started equal, every 
 
 ## The Forward Pass
 
-Running the network on an input is the **forward pass**. Each layer computes `z = W x + b`, applies its activation, and hands the result to the next layer:
+Running the network on an input is the **forward pass**. Each layer checks that the input length matches its weight rows, computes `z = W x + b`, applies its activation, and hands the result to the next layer:
 
 ```ocaml
+let sigmoid x =
+  if x >= 0. then 1. /. (1. +. exp (-.x))
+  else
+    let e = exp x in
+    e /. (1. +. e)
+
 let affine l x =
+  let x_len = Array.length x in
   Array.mapi
     (fun j row ->
+      if x_len <> Array.length row then
+        invalid_arg
+          (Printf.sprintf "Mlp.affine: expected input length %d, got %d"
+             (Array.length row) x_len);
       let s = ref l.b.(j) in
       Array.iteri (fun i wi -> s := !s +. (wi *. x.(i))) row;
       !s)
@@ -57,7 +72,7 @@ let forward net x =
   acts
 ```
 
-Hidden layers use `tanh`, which maps any number into the range -1 to 1. The output layer uses the sigmoid, `1 / (1 + e^(-x))`, which maps into 0 to 1, so the output reads as a probability: "how sure is the network that this input is a 1?"
+Hidden layers use `tanh`, which maps any number into the range -1 to 1. The output layer uses `sigmoid`, which maps into 0 to 1, so the output reads as a probability: "how sure is the network that this input is a 1?" Splitting `sigmoid` into two branches avoids `exp (-.x)` overflowing to infinity on large negative inputs.
 
 The activations make the network more than a linear function. Without them, a stack of layers would collapse into a single matrix multiply, and no number of layers could learn a curved boundary.
 
@@ -71,6 +86,10 @@ Training needs a number that says how wrong the network is. For a probability ou
 let example_loss net x target =
   let eps = 1e-12 in
   let out = predict net x in
+  if Array.length out <> Array.length target then
+    invalid_arg
+      (Printf.sprintf "Mlp.example_loss: expected target length %d, got %d"
+         (Array.length out) (Array.length target));
   let total = ref 0. in
   Array.iteri
     (fun j t ->
@@ -80,7 +99,7 @@ let example_loss net x target =
   !total
 ```
 
-When the target is 1 the loss is `-log p`, which is near 0 when `p` is near 1 and grows without limit as `p` falls toward 0. A target of 0 works the same way with `1 - p`. A confident wrong answer costs far more than an unsure one. The clamp keeps `log` away from 0. `loss` averages `example_loss` over a data set.
+When the target is 1 the loss is `-log p`, which is near 0 when `p` is near 1 and grows without limit as `p` falls toward 0. A target of 0 works the same way with `1 - p`. A confident wrong answer costs far more than an unsure one. The clamp keeps `log` away from 0. `loss` rejects an empty dataset and averages `example_loss` over a data set in one `List.fold_left` pass. `accuracy` also rejects an empty dataset, checks target lengths, and uses `List.fold_left` with `Array.for_all2` to count examples where every output lands on the right side of 0.5.
 
 ## Backpropagation
 
@@ -225,7 +244,19 @@ let numeric = (up -. down) /. (2. *. h) in
 Alcotest.(check (float 1e-6)) "dw" numeric grads.(k).dw.(j).(i)
 ```
 
-The test runs this check over every weight in a small network. Keeping `backprop` separate from `step` makes it possible: the test gets the gradients without the network changing under it. The other tests check layer shapes, that XOR gets all four cases right, and that the circle network scores over 90% on unseen points. They all run in under a tenth of a second:
+The test runs this check over every weight (`dw`) and bias (`db`) in both a single-output `[2; 3; 1]` network and a deeper multi-output `[2; 3; 4; 2]` network:
+
+```ocaml
+l.Mlp.b.(j) <- b +. h;
+let up = Mlp.example_loss net x t in
+l.Mlp.b.(j) <- b -. h;
+let down = Mlp.example_loss net x t in
+l.Mlp.b.(j) <- b;
+let numeric = (up -. down) /. (2. *. h) in
+Alcotest.(check (float 1e-6)) "db" numeric grads.(k).db.(j)
+```
+
+Keeping `backprop` separate from `step` makes this possible: the test gets the gradients without the network changing under it. The other tests check layer shapes, input and dataset validation (including `sigmoid (-1000.)`), that XOR gets all four cases right, and that the circle network scores over 90% on unseen points. They all run in under a tenth of a second:
 
 ```bash
 cd source-code/neural_network

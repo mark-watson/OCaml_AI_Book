@@ -1,5 +1,4 @@
-(* A custom variant type with a comparison that orders by name text,
-   the OCaml analogue of a hand written Ord instance. *)
+(* A custom variant type with a comparison that orders by name text. *)
 
 type my_colors = Orange | Red | Blue | Green | Silver
 

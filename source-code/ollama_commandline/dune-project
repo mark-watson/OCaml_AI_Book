@@ -16,10 +16,12 @@
 (package
  (name ollama_commandline)
  (allow_empty)
- (synopsis "A command-line client for a local [Ollama](https://ollama.com/) model")
+ (synopsis "A command-line client for a local Ollama model")
  (depends
   (ocaml (>= 5.3))
   dune
   cohttp-lwt-unix
+  lwt
+  uri
   yojson
   (alcotest :with-test)))

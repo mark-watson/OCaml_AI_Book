@@ -16,7 +16,7 @@ let differentiate_term t =
 
 let differentiate p =
   let diff_terms = List.filter_map differentiate_term p.poly_terms in
-  if diff_terms = [] then zero_polynomial p.poly_variable
+  if diff_terms = [] then { p with poly_terms = [] }
   else make_polynomial p.poly_variable diff_terms p.poly_domain
 
 let rec differentiate_n p n =
@@ -26,7 +26,7 @@ let rec differentiate_n p n =
 
 let gradient_at p x = polynomial_evaluate (differentiate p) x
 
-let critical_point_p p x tolerance = Float.abs (gradient_at p x) < tolerance
+let is_critical_point p x tolerance = Float.abs (gradient_at p x) < tolerance
 
 let run_smoke_test () =
   let x = make_variable "x" Real in
@@ -61,9 +61,9 @@ let run_smoke_test () =
   print_newline ();
   Printf.printf "gradient-at(p, 0)      : %g  (expected -1)\n" (gradient_at p 0.0);
   Printf.printf "gradient-at(p, 1)      : %g  (expected  5)\n" (gradient_at p 1.0);
-  Printf.printf "critical-point-p(p,1/6): %b  (expected true)\n"
-    (critical_point_p p cp 1e-9);
-  Printf.printf "critical-point-p(p,0)  : %b  (expected false)\n"
-    (critical_point_p p 0.0 1e-9);
+  Printf.printf "is_critical_point(p,1/6): %b  (expected true)\n"
+    (is_critical_point p cp 1e-9);
+  Printf.printf "is_critical_point(p,0)  : %b  (expected false)\n"
+    (is_critical_point p 0.0 1e-9);
   print_newline ();
   print_endline "=================================="

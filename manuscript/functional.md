@@ -15,10 +15,9 @@ module State = struct
     let a, s' = m s in
     (f a) s'
 
-  (* let* enables do-notation style sequencing *)
   let ( let* ) = bind
   let ( >>= ) = bind
-  let ( >> ) m1 m2 = bind m1 (fun _ -> m2)
+  let ( >> ) (m1 : ('s, unit) t) m2 = bind m1 (fun () -> m2)
 
   let get s = (s, s)
   let put n _ = ((), n)
@@ -44,7 +43,7 @@ OCaml lets you name a binding operator `let*`. When you write `let* x = m in ...
 ```ocaml
 open State
 
-(* Increment the state, returning the old value. do-notation style. *)
+(* Increment the state, returning the old value. *)
 let increment_state =
   let* n = get in
   let* () = put (n + 1) in
@@ -110,7 +109,7 @@ The handler reuses the monad's idea: every case returns a function from a state 
 - On `Get`, the step receives the current state `s`, resumes the computation with `s` as `get`'s answer, and passes `s` on unchanged to whatever comes next. That is why `s` appears twice.
 - On `Put s'`, the step ignores the old state, resumes with `()`, and passes the new state `s'` along.
 
-These are **deep** handlers: when `continue k` resumes the computation, the same handler is still installed around it, so the next `get` or `put` lands back in `run_state`. The `(s : S.t)` annotation is needed because inside an `effect` case the type checker knows the answer type only locally, and the annotation tells it which state type the step takes. `eval_state`, `exec_state`, and `map_state` are one-liners on top of `run_state`, as before.
+These are **deep** handlers: when `continue k` resumes the computation, the same handler is still installed around it, so the next `get` or `put` lands back in `run_state`. The `(s : S.t)` annotation is needed because inside an `effect` case the type checker knows the answer type only locally, and the annotation tells it which state type the step takes. `eval_state` and `exec_state` are one-liners on top of `run_state`, while `map_state` reads the current state with `get ()`, runs `f`, transforms the `(value, state)` pair with `g`, writes the new state with `put`, and returns the new value so you can compose it inside `run_state`.
 
 The gain is in how you write stateful code. Here is `increment_state` again:
 
@@ -209,13 +208,14 @@ The timer wraps a function, prints how long it took, and returns its value:
 
 ```ocaml
 let time_it label f =
-  let t0 = Unix.gettimeofday () in
-  let v = f () in
-  Printf.printf "%s: %.6f s\n%!" label (Unix.gettimeofday () -. t0);
-  v
+  let t0 = Sys.time () in
+  Fun.protect
+    ~finally:(fun () ->
+      Printf.printf "%s: %.6f s\n%!" label (Sys.time () -. t0))
+    f
 ```
 
-`Unix.gettimeofday` returns wall-clock seconds as a float. Because `time_it` returns `v`, you can wrap any expression in it without changing what the program computes.
+`Sys.time` returns CPU time in seconds as a float. `Fun.protect` runs the `~finally` callback to print the elapsed time even if `f ()` raises an exception, and `time_it` returns `f ()`'s value so you can wrap any expression without changing what the program computes.
 
 The timeout is the interesting part. It runs `f ()` but gives up with `None` if the work runs past a deadline:
 
@@ -223,24 +223,27 @@ The timeout is the interesting part. It runs `f ()` but gives up with `None` if 
 exception Timeout
 
 let timeout seconds f =
+  if not (seconds > 0.) then
+    invalid_arg "timeout: seconds must be positive";
   let old = Sys.signal Sys.sigalrm (Sys.Signal_handle (fun _ -> raise Timeout)) in
   let disarm () =
     ignore (Unix.setitimer Unix.ITIMER_REAL
               { Unix.it_interval = 0.; it_value = 0. });
     Sys.set_signal Sys.sigalrm old
   in
-  ignore (Unix.setitimer Unix.ITIMER_REAL
-            { Unix.it_interval = 0.; it_value = seconds });
-  match f () with
-  | v -> disarm (); Some v
-  | exception Timeout -> disarm (); None
+  Fun.protect ~finally:disarm (fun () ->
+    ignore (Unix.setitimer Unix.ITIMER_REAL
+              { Unix.it_interval = 0.; it_value = seconds });
+    match f () with
+    | v -> Some v
+    | exception Timeout -> None)
 ```
 
-Here is how it works. `Unix.setitimer` arms an interval timer that fires the `SIGALRM` signal after `seconds`. The signal handler raises the `Timeout` exception. The `match f () with` form catches both a normal result and that exception: a normal value gives `Some v`, and `Timeout` gives `None`. Either way `disarm` cancels the timer and restores the old signal handler, so the timeout leaves no trace behind.
+Here is how it works. First `timeout` checks that `seconds` is positive. Then `Unix.setitimer` arms an interval timer that fires the `SIGALRM` signal after `seconds`. The signal handler raises the `Timeout` exception. The `match f () with` form catches both a normal result and that exception: a normal value gives `Some v`, and `Timeout` gives `None`. Wrapping the call in `Fun.protect ~finally:disarm` cancels the timer and restores the old signal handler in every case, even if `f ()` raises another exception.
 
 One detail makes this work. OCaml delivers signals at memory allocation points, so a loop that allocates (like the sieve building lists) can be cut off mid-run. A tight loop that never allocates could run past the deadline, but the allocating computations in this book are all interruptible.
 
-The demo prints how long the prime runs take, then tries the sieve under a 0.1 second limit for growing sizes:
+The demo prints how long the prime runs take, then tries the sieve under a 0.1 second limit for growing sizes, using a single-pass tail-recursive `last` helper to walk to the end of each list:
 
 ```ocaml
 List.iter

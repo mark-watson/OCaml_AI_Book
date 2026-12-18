@@ -1,5 +1,4 @@
-(* Hello world: a page plus one bridge handler that echoes a greeting. OCaml
-   port of the Haskell webkit-haskell HelloWorld example. *)
+(* Hello world: a page plus one bridge handler that echoes a greeting. *)
 
 let page =
   {html|<!DOCTYPE html>
@@ -14,7 +13,7 @@ let page =
   <script>
     async function greet() {
       const name = document.getElementById('name').value;
-      const r = await window.webkit_haskell.invoke('greet', { name: name });
+      const r = await window.webview.invoke('greet', { name: name });
       document.getElementById('out').textContent = r.message;
     }
   </script>
@@ -27,7 +26,9 @@ let () =
       let name =
         match payload with
         | `Assoc kv -> (
-          match List.assoc_opt "name" kv with Some (`String s) -> s | _ -> "")
+            match List.assoc_opt "name" kv with
+            | Some (`String s) -> String.trim s
+            | _ -> "")
         | _ -> ""
       in
       let name = if name = "" then "world" else name in

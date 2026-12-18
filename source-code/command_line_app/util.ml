@@ -1,10 +1,19 @@
 (* Shared helpers for the command-line examples. *)
 
 let read_file path =
-  let ic = open_in_bin path in
-  Fun.protect
-    ~finally:(fun () -> close_in ic)
-    (fun () -> really_input_string ic (in_channel_length ic))
+  In_channel.with_open_bin path In_channel.input_all
+
+let append_file path s =
+  Out_channel.with_open_gen
+    [ Open_wronly; Open_append; Open_creat ]
+    0o644 path
+    (fun oc -> Out_channel.output_string oc s)
+
+let safe_file_reader path =
+  try read_file path
+  with Sys_error msg ->
+    Printf.eprintf "Error: %s\n" msg;
+    ""
 
 let words s =
   s

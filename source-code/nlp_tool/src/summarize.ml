@@ -1,6 +1,6 @@
-(* Extractive summarization, ported from the Haskell Summarize module. It scores
-   each sentence by how well its words fit the document's best categories, then
-   returns the highest-scoring couple of sentences. *)
+(* Extractive summarization: scores each sentence by how well its words and
+   bigrams fit the document's best categories, then returns up to two
+   highest-scoring sentences in document order. *)
 
 let safe_lookup key alist = Option.value ~default:0. (List.assoc_opt key alist)
 
@@ -15,64 +15,72 @@ let score_for_sentence words (cat_maps : Nlp_data.ngrams) best_cats =
       acc +. (safe_lookup cat best_cats *. score_sentence_helper words m))
     0. cat_maps
 
-let merge_pairs a b =
-  let tbl = Hashtbl.create 16 in
-  let add (k, v) =
-    Hashtbl.replace tbl k (v +. Option.value ~default:0. (Hashtbl.find_opt tbl k))
-  in
-  List.iter add a;
-  List.iter add b;
-  Hashtbl.fold (fun k v acc -> (k, v) :: acc) tbl []
+let take n lst = List.filteri (fun i _ -> i < n) lst
 
-let summarize ~onegrams ~twograms s =
-  let words = Nlp_utils.split_words (Nlp_utils.clean_text s) in
-  let best_cats = Categorize.best_categories ~onegrams ~twograms words in
+let sanitize s =
+  s
+  |> Nlp_utils.replace_all "\r" " "
+  |> Nlp_utils.replace_all "\n" " "
+  |> Nlp_utils.replace_all "\"" "'"
+  |> String.trim
+
+let summarize_core ~onegrams ~twograms ~best_cats s =
   let sentences = Sentence.segment s in
-  let result1 =
-    List.map
-      (fun sent ->
-        (sent, score_for_sentence (Nlp_utils.split_words sent) onegrams best_cats))
+  let scored =
+    List.mapi
+      (fun idx sent ->
+        let sent_words = Nlp_utils.split_words sent in
+        let s1 = score_for_sentence sent_words onegrams best_cats in
+        let s2 =
+          score_for_sentence (Nlp_utils.bigram_s sent_words) twograms best_cats
+        in
+        (idx, sent, s1 +. s2))
       sentences
+    |> List.filter (fun (_, _, score) -> score > 0.05)
   in
-  (* The Haskell version unioned result1 with itself here (a typo for result2);
-     using result2 lets the 2-gram scores actually contribute. *)
-  let result2 =
-    List.map
-      (fun sent ->
-        ( sent,
-          score_for_sentence
-            (Nlp_utils.bigram_s (Nlp_utils.split_words sent))
-            twograms best_cats ))
-      sentences
+  let top =
+    scored
+    |> List.sort (fun (i1, _, sc1) (i2, _, sc2) ->
+           let c = Float.compare sc2 sc1 in
+           if c <> 0 then c else Int.compare i1 i2)
+    |> take 2
+    |> List.sort (fun (i1, _, _) (i2, _, _) -> Int.compare i1 i2)
   in
-  let merged =
-    merge_pairs result1 result2 |> List.filter (fun (_, v) -> v > 0.05)
-  in
-  let tier t = List.filter (fun (_, v) -> v > t) merged in
-  let exactly_two xs = List.length xs = 2 in
-  let rec cascade = function
-    | t :: rest ->
-      let c = tier t in
-      if exactly_two c then c else cascade rest
-    | [] ->
-      if List.length merged < 3 then merged
-      else ( match merged with a :: b :: _ -> [ a; b ] | _ -> merged)
-  in
-  cascade [ 10.; 7.; 4.; 3.; 2.; 1.; 0.5 ]
+  List.map (fun (_, sent, score) -> (sent, score)) top
 
-let drop_last s =
-  if s = "" then "" else String.sub s 0 (String.length s - 1)
-
-let summarize_s ~onegrams ~twograms s =
-  let parts = summarize ~onegrams ~twograms s in
-  let a =
-    List.fold_left (fun acc (sent, _) -> acc ^ sent ^ " ") "" parts
-    |> Nlp_utils.replace_all "\n" " "
-    |> Nlp_utils.replace_all "\"" "'"
+let summarize_with_model ?best_cats (model : Categorize.model) s =
+  let best_cats =
+    match best_cats with
+    | Some cats -> cats
+    | None ->
+      let words = Nlp_utils.split_words (Nlp_utils.clean_text s) in
+      Categorize.best_categories_with_model model words
   in
-  if a <> "" then drop_last a
-  else
+  summarize_core ~onegrams:model.onegrams ~twograms:model.twograms ~best_cats s
+
+let summarize ~onegrams ~twograms ?best_cats s =
+  let best_cats =
+    match best_cats with
+    | Some cats -> cats
+    | None ->
+      let words = Nlp_utils.split_words (Nlp_utils.clean_text s) in
+      Categorize.best_categories ~onegrams ~twograms words
+  in
+  summarize_core ~onegrams ~twograms ~best_cats s
+
+let format_summary parts s =
+  match parts with
+  | _ :: _ -> parts |> List.map fst |> String.concat " " |> sanitize
+  | [] -> (
     match Sentence.segment s with
-    | x :: y :: _ -> drop_last (x ^ y)
-    | [ x ] -> drop_last x
-    | [] -> ""
+    | x :: y :: _ -> sanitize (String.concat " " [ x; y ])
+    | [ x ] -> sanitize x
+    | [] -> "")
+
+let summarize_s_with_model ?best_cats (model : Categorize.model) s =
+  let parts = summarize_with_model ?best_cats model s in
+  format_summary parts s
+
+let summarize_s ~onegrams ~twograms ?best_cats s =
+  let parts = summarize ~onegrams ~twograms ?best_cats s in
+  format_summary parts s

@@ -1,18 +1,32 @@
 (* Shared helpers for the impure examples. *)
 
-let read_file path =
-  let ic = open_in_bin path in
-  Fun.protect
-    ~finally:(fun () -> close_in ic)
-    (fun () -> really_input_string ic (in_channel_length ic))
+module StringSet = Set.Make (String)
 
-(* Split on any whitespace, dropping empty pieces, like Haskell `words`. *)
+let read_file path =
+  In_channel.with_open_bin path In_channel.input_all
+
 let words s =
   s
   |> String.map (fun c -> if c = '\t' || c = '\n' || c = '\r' then ' ' else c)
   |> String.split_on_char ' '
   |> List.filter (fun w -> w <> "")
 
-(* Render a string list the way Haskell `show` does: ["a","b"]. *)
 let show_words ws =
   "[" ^ String.concat "," (List.map (Printf.sprintf "%S") ws) ^ "]"
+
+let file_to_words path =
+  read_file path |> String.lowercase_ascii |> words |> StringSet.of_list
+
+let common_words f1 f2 =
+  StringSet.elements (StringSet.inter (file_to_words f1) (file_to_words f2))
+
+let rec read_int () =
+  print_endline "Enter an integer number:";
+  match In_channel.input_line In_channel.stdin with
+  | None -> None
+  | Some line ->
+    (match int_of_string_opt (String.trim line) with
+     | Some n -> Some n
+     | None ->
+       print_endline "Error: invalid integer, please try again.";
+       read_int ())

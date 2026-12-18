@@ -1,3 +1,7 @@
 (executable
  (name timer_test)
  (libraries unix))
+
+(rule
+ (alias runtest)
+ (action (run ./timer_test.exe)))

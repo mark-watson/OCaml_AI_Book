@@ -8,9 +8,12 @@ let last_suit_bid history =
   | Some (_, b) -> Some b
   | None -> None
 
-(* 1C = 0, 1D = 1, ..., 7NT = 34 *)
+let last_non_pass history =
+  List.find_opt (fun (_, b) -> b <> Pass) history
+
+(* 1C = 0, 1D = 1, ..., 7NT = 34; levels outside 1..7 return None. *)
 let bid_index = function
-  | Suit_bid (level, strain) ->
+  | Suit_bid (level, strain) when level >= 1 && level <= 7 ->
     let si =
       match strain with
       | Suit_strain Clubs -> 0 | Suit_strain Diamonds -> 1
@@ -35,6 +38,27 @@ let bidding_complete history =
 let passed_out history =
   List.length history = 4 && List.for_all (fun (_, b) -> b = Pass) history
 
+let is_legal_bid history actor bid =
+  if bidding_complete history then false
+  else
+    match bid with
+    | Pass -> true
+    | Suit_bid _ -> (
+      match bid_index bid with
+      | None -> false
+      | Some _ -> (
+        match last_suit_bid history with
+        | None -> true
+        | Some highest -> bid_higher_than bid highest))
+    | Double_bid -> (
+      match last_non_pass history with
+      | Some (p, Suit_bid _) -> side p <> side actor
+      | _ -> false)
+    | Redouble_bid -> (
+      match last_non_pass history with
+      | Some (p, Double_bid) -> side p <> side actor
+      | _ -> false)
+
 let extract_contract history _dealer =
   let rec find_last_suit = function
     | (p, Suit_bid (l, s)) :: _ -> Some (Suit_bid (l, s), p)
@@ -52,15 +76,15 @@ let extract_contract history _dealer =
       | [] -> final_bidder
     in
     let declarer = first_bidder chrono in
-    let rec check_double lst d =
-      match lst with
-      | (_, Suit_bid _) :: _ -> d
-      | (_, Double_bid) :: xs when d = 0 -> check_double xs 1
-      | (_, Redouble_bid) :: xs when d = 1 -> check_double xs 2
-      | _ :: xs -> check_double xs d
-      | [] -> d
+    (* history is newest-first: inspect calls after the final Suit_bid. *)
+    let rec check_double = function
+      | (_, Suit_bid _) :: _ -> 0
+      | (_, Redouble_bid) :: _ -> 2
+      | (_, Double_bid) :: _ -> 1
+      | _ :: xs -> check_double xs
+      | [] -> 0
     in
-    Some (contract, declarer, check_double history 0)
+    Some (contract, declarer, check_double history)
   | _ -> None
 
 let first_suit_bid_of history who =
@@ -73,7 +97,15 @@ let first_suit_bid_of history who =
   | first :: _ -> Some first
   | [] -> None
 
+let last_suit_bid_of history who =
+  match
+    List.find_opt (fun (bidder, bid) -> bidder = who && is_suit_bid bid) history
+  with
+  | Some (_, bid) -> Some bid
+  | None -> None
+
 let find_partner_opening history me = first_suit_bid_of history (partner me)
+let find_partner_latest history me = last_suit_bid_of history (partner me)
 let find_my_opening history me = first_suit_bid_of history me
 
 let stayman_response_p a b =
@@ -118,11 +150,11 @@ let ai_opening_bid hand =
   else if balanced && hcp >= 20 && hcp <= 21 then Some (Suit_bid (2, No_trump))
   else if balanced && hcp >= 15 && hcp <= 17 then Some (Suit_bid (1, No_trump))
   else if hcp >= 13 && hcp <= 21 then Some (Suit_bid (1, opening_suit))
-  else if hcp < 13 && seven_card_suits <> [] then
-    Some (Suit_bid (3, List.hd seven_card_suits))
-  else if hcp < 13 && hcp >= 5 && weak_two_suits <> [] then
-    Some (Suit_bid (2, List.hd weak_two_suits))
-  else None
+  else
+    match (seven_card_suits, weak_two_suits) with
+    | s :: _, _ when hcp < 13 -> Some (Suit_bid (3, s))
+    | _, s :: _ when hcp < 13 && hcp >= 5 -> Some (Suit_bid (2, s))
+    | _ -> None
 
 let respond_to_1nt hand hcp =
   let s = suit_length Spades hand and h = suit_length Hearts hand in
@@ -237,9 +269,9 @@ let ai_opener_rebid hand my_opening partner_response =
          else if s >= 4 then Suit_bid (lvl, Suit_strain Spades)
          else Suit_bid (lvl, Suit_strain Diamonds))
     else if blackwood_response_p partner_response then
-      Some (Suit_bid (5, int_to_strain (count_rank hand Ace mod 5)))
+      Some (Suit_bid (5, int_to_strain (count_rank hand Ace mod 4)))
     else if blackwood_king_ask_p partner_response then
-      Some (Suit_bid (6, int_to_strain (count_rank hand King mod 5)))
+      Some (Suit_bid (6, int_to_strain (count_rank hand King mod 4)))
     else if gerber_response_p partner_response my_opening then
       Some
         (match count_rank hand Ace with
@@ -287,20 +319,22 @@ let ai_opener_rebid hand my_opening partner_response =
 let ensure_legal_bid raw current =
   match raw with
   | None -> None
-  | Some bid -> (
-    match current with
-    | None -> Some bid
-    | Some highest ->
-      if not (is_suit_bid bid) then Some bid
-      else if bid_higher_than bid highest then Some bid
-      else None)
+  | Some (Suit_bid _ as bid) -> (
+    match bid_index bid with
+    | None -> None
+    | Some _ -> (
+      match current with
+      | None -> Some bid
+      | Some highest ->
+        if bid_higher_than bid highest then Some bid else None))
+  | Some bid -> Some bid
 
 let ai_select_bid hand history me _dealer =
   let current_highest = last_suit_bid history in
-  let partner_bid = find_partner_opening history me in
+  let partner_latest = find_partner_latest history me in
   let my_bid = find_my_opening history me in
   let raw_bid =
-    match (my_bid, partner_bid) with
+    match (my_bid, partner_latest) with
     | Some mb, Some pb -> ai_opener_rebid hand mb pb
     | None, Some pb -> ai_responding_bid hand pb
     | _ -> (

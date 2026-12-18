@@ -40,7 +40,7 @@ type t = Orange | Red | Blue | Green | Silver
 
 val show : t -> string
 
-(* Alphabetical by constructor name, like the Haskell custom Ord instance. *)
+(* Alphabetical ordering by constructor name. *)
 val compare : t -> t -> int
 val equal : t -> t -> bool
 val ( < ) : t -> t -> bool
@@ -63,7 +63,7 @@ let show = function
   | Green -> "Green"
   | Silver -> "Silver"
 
-(* Custom order: alphabetical by constructor name. *)
+(* Order colors alphabetically by constructor name. *)
 let compare a b = String.compare (show a) (show b)
 
 let equal a b = compare a b = 0
@@ -81,37 +81,65 @@ The form `My_colors.(...)` opens the module just for the expression in the paren
 
 ## Writing Tests
 
-The file `test/test_my_colors.ml` holds the suite. A test is a function of type `unit -> unit` that makes one or more checks. The core check is `Alcotest.check`, which takes a *testable* (a description of how to compare and print a type), a message, the expected value, and the actual value:
+The file `test/test_my_colors.ml` holds the suite. A test is a function of type `unit -> unit` that makes one or more checks. The core check is `Alcotest.check`, which takes a *testable* (a description of how to print and compare a type), a message, the expected value, and the actual value.
+
+Alcotest ships built-in testables like `int`, `string`, and `bool`. For your own type, build one with `Alcotest.testable`, passing a printer and an equality function:
 
 ```ocaml
-let test_head () =
-  Alcotest.(check int) "first Int" 1 (List.hd [ 1; 2; 3; 4 ]);
-  Alcotest.(check string) "first string" "the" (List.hd [ "the"; "dog"; "ran" ])
+let color_testable =
+  Alcotest.testable
+    (fun fmt c -> Format.pp_print_string fmt (My_colors.show c))
+    My_colors.equal
 ```
 
-`Alcotest.(check int)` opens the Alcotest module so `int` names the built-in testable for integers; `check string` and `check bool` work the same way. If the expected and actual values differ, Alcotest prints both and fails the case.
-
-To test that code raises an exception, use `check_raises`. It runs a function and checks that it throws the exact exception you name:
+The first two test functions check `show` and `equal`:
 
 ```ocaml
-let test_head_empty () =
-  Alcotest.check_raises "empty list raises"
-    (Failure "hd") (fun () -> ignore (List.hd ([] : int list)))
+let test_show () =
+  Alcotest.(check string) "Orange" "Orange" (My_colors.show Orange);
+  Alcotest.(check string) "Red" "Red" (My_colors.show Red);
+  Alcotest.(check string) "Blue" "Blue" (My_colors.show Blue);
+  Alcotest.(check string) "Green" "Green" (My_colors.show Green);
+  Alcotest.(check string) "Silver" "Silver" (My_colors.show Silver)
+
+let test_equal () =
+  let all = My_colors.[ Orange; Red; Blue; Green; Silver ] in
+  List.iter
+    (fun c ->
+       Alcotest.(check bool)
+         (My_colors.show c ^ " equals itself")
+         true (My_colors.equal c c))
+    all;
+  Alcotest.(check bool) "Red <> Blue" false (My_colors.equal Red Blue);
+  Alcotest.(check bool) "Green <> Silver" false (My_colors.equal Green Silver)
 ```
 
-`List.hd` on an empty list raises `Failure "hd"`, so this case passes. The type annotation `([] : int list)` tells the compiler which empty list this is, since `[]` alone is polymorphic.
+`Alcotest.(check string)` opens the Alcotest module so `string` names the built-in testable for strings; `check bool` and `check int` work the same way. If the expected and actual values differ, Alcotest prints both and fails the case.
 
-The color tests check the custom order:
+The next two tests check the custom ordering operators and `List.sort`:
 
 ```ocaml
-let test_descending () =
-  Alcotest.(check bool) "Green < Red" true My_colors.(Green < Red)
+let test_compare_and_operators () =
+  Alcotest.(check bool) "Blue < Green" true My_colors.(Blue < Green);
+  Alcotest.(check bool) "Green < Orange" true My_colors.(Green < Orange);
+  Alcotest.(check bool) "Orange < Red" true My_colors.(Orange < Red);
+  Alcotest.(check bool) "Red < Silver" true My_colors.(Red < Silver);
+  Alcotest.(check bool) "Green < Red" true My_colors.(Green < Red);
+  Alcotest.(check bool) "Red > Green" true My_colors.(Red > Green);
+  Alcotest.(check bool) "Red > Silver is false" false My_colors.(Red > Silver);
+  Alcotest.(check int) "compare equal" 0 (My_colors.compare Orange Orange);
+  Alcotest.(check bool) "compare less" true (My_colors.compare Blue Silver < 0);
+  Alcotest.(check bool) "compare greater" true (My_colors.compare Silver Blue > 0)
 
-let test_ascending () =
-  Alcotest.(check bool) "Red > Silver is false" false My_colors.(Red > Silver)
+let test_sort () =
+  let unsorted = My_colors.[ Silver; Red; Orange; Green; Blue ] in
+  let expected = My_colors.[ Blue; Green; Orange; Red; Silver ] in
+  Alcotest.(check (list color_testable))
+    "sorted alphabetically" expected
+    (List.sort My_colors.compare unsorted)
 ```
 
-"Green" sorts before "Red", so `Green < Red` is `true`. "Red" does not sort after "Silver", so `Red > Silver` is `false`. Both checks confirm the alphabetical rule.
+In `test_sort`, `Alcotest.(check (list color_testable))` combines the built-in `list` combinator with `color_testable`, so Alcotest compares two color lists and prints color names if the sort fails.
 
 ## Running the Suite
 
@@ -119,14 +147,12 @@ The `main` function names the suite and groups the cases. `Alcotest.run` takes a
 
 ```ocaml
 let () =
-  Alcotest.run "MyColors"
-    [ ( "head",
-        [ Alcotest.test_case "returns the first element" `Quick test_head;
-          Alcotest.test_case "throws on empty list" `Quick test_head_empty ] );
-      ( "MyColors",
-        [ Alcotest.test_case "custom compare descending" `Quick test_descending;
-          Alcotest.test_case "custom compare ascending" `Quick test_ascending ] );
-    ]
+  Alcotest.run "My_colors"
+    [ ( "My_colors",
+        [ Alcotest.test_case "show renders all constructors" `Quick test_show;
+          Alcotest.test_case "equal checks reflexivity and inequality" `Quick test_equal;
+          Alcotest.test_case "compare and < / > order alphabetically" `Quick test_compare_and_operators;
+          Alcotest.test_case "List.sort orders all constructors" `Quick test_sort ] ) ]
 ```
 
 `test_case` takes a label, a speed level (`` `Quick `` or `` `Slow `` so you can skip slow tests when you want a fast run), and the test function. Run the whole thing with:
@@ -136,4 +162,4 @@ cd source-code/testing
 dune runtest
 ```
 
-Alcotest prints one line per case and a summary. On a failure it shows the group, the case, and the expected against the actual value, so you can jump straight to the problem. Every example in this book responds to `dune runtest`, and now you can read any of those suites: they all use the `check`, `check_raises`, `test_case`, and `run` pieces you just saw.
+Alcotest prints one line per case and a summary. On a failure it shows the group, the case, and the expected against the actual value, so you can jump straight to the problem. Every example in this book responds to `dune runtest`, and now you can read any of those suites: they all use the `testable`, `check`, `test_case`, and `run` pieces you just saw.

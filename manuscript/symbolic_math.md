@@ -6,7 +6,7 @@ Symbolic math is a good showcase for OCaml. Variant types model the shapes a mat
 
 ## Exact Rationals
 
-Coefficients here are exact fractions, not floats, so `1/3` stays `1/3` and never drifts. OCaml has no built-in rational type, so `src/rational.ml` supplies one. A rational is a record of a numerator and denominator, always kept in lowest terms with a positive denominator:
+Coefficients here are exact fractions, not floats, so `1/3` stays `1/3` and never drifts. OCaml has no built-in rational type, so `src/rational.ml` supplies one, and `src/rational.mli` keeps `type t` abstract so callers cannot build unnormalized values. A rational holds a numerator and denominator in lowest terms with a positive denominator:
 
 ```ocaml
 type t = { num : int; den : int }
@@ -14,7 +14,9 @@ type t = { num : int; den : int }
 let rec gcd a b = if b = 0 then a else gcd b (a mod b)
 
 let make num den =
-  if den = 0 then failwith "Rational.make: zero denominator";
+  if den = 0 then invalid_arg "Rational.make: zero denominator";
+  if num = min_int || den = min_int then
+    invalid_arg "Rational.make: min_int is not supported";
   let sign = if den < 0 then -1 else 1 in
   let num = num * sign and den = den * sign in
   let g = gcd (abs num) den in
@@ -22,23 +24,29 @@ let make num den =
   { num = num / g; den = den / g }
 ```
 
-`make` is the only way to build a rational, and it normalizes on the way in: it moves the sign to the numerator and divides both parts by their greatest common divisor. Because every rational is born normalized, equality is just field equality, and the arithmetic stays simple:
+`make` rejects a zero denominator or `min_int` (whose absolute value overflows), moves the sign to the numerator, and divides both parts by their greatest common divisor. Because every rational stays normalized, equality checks the fields directly. The arithmetic functions cancel common factors before they multiply to avoid integer overflow:
 
 ```ocaml
-let add a b = make ((a.num * b.den) + (b.num * a.den)) (a.den * b.den)
-let sub a b = make ((a.num * b.den) - (b.num * a.den)) (a.den * b.den)
-let mul a b = make (a.num * b.num) (a.den * b.den)
-let div a b = make (a.num * b.den) (a.den * b.num)
+let add a b =
+  let g = gcd a.den b.den in
+  let a_den' = a.den / g in
+  let b_den' = b.den / g in
+  make ((a.num * b_den') + (b.num * a_den')) (a_den' * b.den)
+
+let mul a b =
+  let g1 = gcd (abs a.num) b.den in
+  let g2 = gcd (abs b.num) a.den in
+  make ((a.num / g1) * (b.num / g2)) ((a.den / g2) * (b.den / g1))
 ```
 
-Each operation runs the school-book formula and lets `make` reduce the answer. There is also `to_float` for when you need a number, and `to_string`, which hides the denominator when it is 1 so a whole number prints as `5`, not `5/1`.
+`sub` and `div` follow the same pattern, and `div` raises `Invalid_argument` when the divisor is zero. `src/rational.mli` also exports `num`, `den`, `to_float`, and `to_string`, which hides the denominator when it is 1 so a whole number prints as `5`, not `5/1`.
 
 ## Modeling the Math
 
 The file `src/types.ml` defines the objects the library works with. It starts with the small pieces. A *domain* says what kind of number a value ranges over, a *variable* pairs a name with a domain, and a *constant* is a named value that can be exact or one of the symbols pi and e:
 
 ```ocaml
-type domain = Real | Complex | Integer_
+type domain = Real | Complex | Integer
 
 type variable = { var_name : string; var_domain : domain }
 
@@ -82,6 +90,12 @@ let make_polynomial var terms domain =
   let tbl = Hashtbl.create 16 in
   List.iter
     (fun t ->
+      if not (variable_eq t.term_variable var) then
+        invalid_arg
+          (Printf.sprintf
+             "make_polynomial: term variable %s does not match polynomial \
+              variable %s"
+             t.term_variable.var_name var.var_name);
       let e = t.term_exponent in
       let c =
         match Hashtbl.find_opt tbl e with
@@ -99,7 +113,7 @@ let make_polynomial var terms domain =
   ...
 ```
 
-It walks the terms and sums coefficients into a hash table keyed by exponent, so two `x^2` terms merge into one. Then it folds the table into a list, skipping any zero coefficient, and sorts by exponent from high to low. Because every polynomial passes through `make_polynomial`, addition can be careless: it just concatenates the two term lists and lets the constructor tidy up.
+It first checks that every term uses the same variable `var`, then sums coefficients into a hash table keyed by exponent so two `x^2` terms merge into one. Next it folds the table into a list, drops any zero coefficient, and sorts by exponent from high to low. Because every polynomial passes through `make_polynomial`, addition only needs to concatenate the two term lists and let the constructor clean up.
 
 ```ocaml
 let polynomial_add p q =
@@ -123,7 +137,7 @@ let polynomial_evaluate_q p x =
     Rational.zero p.poly_terms
 ```
 
-`List.fold_left` runs an accumulator across the list. Here it starts at zero and adds `coefficient * x^exponent` for each term. Splitting into an exact and a float version is an OCaml habit: one function per numeric type, rather than one overloaded function, because the types are different.
+`List.fold_left` runs an accumulator across the list. Here it starts at zero and adds `coefficient * x^exponent` for each term. Both `rat_pow` and `float_pow` raise values to a power in `O(log n)` steps by repeated squaring. Splitting into an exact and a float version is an OCaml habit: one function per numeric type, rather than one overloaded function, because the types differ.
 
 ## Differentiation
 
@@ -147,17 +161,18 @@ Returning an `option` is the key move. A constant term gives `None`, every other
 ```ocaml
 let differentiate p =
   let diff_terms = List.filter_map differentiate_term p.poly_terms in
-  if diff_terms = [] then zero_polynomial p.poly_variable
+  if diff_terms = [] then { p with poly_terms = [] }
   else make_polynomial p.poly_variable diff_terms p.poly_domain
 ```
 
-`List.filter_map` applies a function that returns an `option` and keeps only the `Some` results, so it filters and maps at once. Higher derivatives come from applying `differentiate` `n` times, and `gradient_at` evaluates the derivative at a point:
+`List.filter_map` applies a function that returns an `option` and keeps only the `Some` results, so it filters and maps at once. When no terms remain, `{ p with poly_terms = [] }` produces the zero polynomial while keeping `p.poly_domain`. Higher derivatives come from `differentiate_n`, `gradient_at` evaluates the derivative at a point, and `is_critical_point` tests whether the gradient is within a tolerance of zero:
 
 ```ocaml
 let gradient_at p x = polynomial_evaluate (differentiate p) x
+let is_critical_point p x tolerance = Float.abs (gradient_at p x) < tolerance
 ```
 
-For `p = 3x^2 - x + 5`, the library gives `p' = 6x - 1`, `p'' = 6`, and `p''' = 0`. Evaluating `p'` at 0 gives -1, and at 1 gives 5, which the smoke test checks.
+For `p = 3x^2 - x + 5`, the library gives `p' = 6x - 1`, `p'' = 6`, and `p''' = 0`. Evaluating `p'` at 0 gives -1, at 1 gives 5, and `is_critical_point` confirms the minimum at `1/6`.
 
 ## Integration and Definite Integrals
 
@@ -174,7 +189,7 @@ let integrate_term t =
   }
 ```
 
-Every term integrates (there is no exponent that fails), so `integrate` maps `integrate_term` over the terms without needing to drop anything. A definite integral uses the Fundamental Theorem of Calculus: integrate to get `F`, then compute `F(b) - F(a)`:
+Every term integrates, so `integrate` maps `integrate_term` over the terms and preserves `p.poly_domain` when the polynomial is zero. A definite integral uses the Fundamental Theorem of Calculus: integrate to get `F`, then compute `F(b) - F(a)`:
 
 ```ocaml
 let evaluate_definite p lower upper =
@@ -184,13 +199,13 @@ let evaluate_definite p lower upper =
   polynomial_evaluate f b -. polynomial_evaluate f a
 ```
 
-A bound can be an exact number or a named constant, modeled by a small variant:
+A bound can be an exact number or a named constant:
 
 ```ocaml
 type bound = BNum of Rational.t | BConst of constant
 ```
 
-So you can integrate from 0 to 1, or from 0 to pi, and `resolve_bound_to_float` turns either kind of bound into a number. For `p = 3x^2 - x + 5`, the integral is `x^3 - (1/2)x^2 + 5x`, and the definite integral from 0 to 1 is 5.5.
+`make_integral` checks that the integrand uses the integration variable and that the caller provides either both bounds or neither; `is_definite` reports whether bounds exist. You can integrate from 0 to 1 or from 0 to pi, and `resolve_bound_to_float` turns either kind of bound into a float. For `p = 3x^2 - x + 5`, the integral is `x^3 - (1/2)x^2 + 5x`, and the definite integral from 0 to 1 is 5.5.
 
 ## Running It
 

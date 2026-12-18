@@ -1,6 +1,6 @@
-(* Core bridge types. The constructor order is chosen so OCaml's polymorphic
-   compare matches the Haskell derived/custom Ord instances: suits low to high,
-   ranks 2 to Ace, players N,E,S,W, and SuitStrain below NoTrump. *)
+(* Core bridge types. The constructor order ensures OCaml's polymorphic compare
+   orders suits low to high, ranks 2 to Ace, players N,E,S,W, and Suit_strain
+   below No_trump. *)
 
 type suit = Clubs | Diamonds | Hearts | Spades
 

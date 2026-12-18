@@ -7,8 +7,7 @@ let show = function
   | Green -> "Green"
   | Silver -> "Silver"
 
-(* Custom order: alphabetical by constructor name, matching the Haskell
-   `instance Ord MyColors where compare c1 c2 = compare (show c1) (show c2)`. *)
+(* Order colors alphabetically by constructor name. *)
 let compare a b = String.compare (show a) (show b)
 
 let equal a b = compare a b = 0

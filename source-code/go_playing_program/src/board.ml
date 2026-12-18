@@ -1,9 +1,6 @@
-(* Board: the core Go engine, ported from the Haskell Board module. It handles
-   captures, suicide, ko, legal moves, area scoring, and eye detection. The grid
-   is a flat int array (0 = empty, 1 = black, 2 = white); boards are persistent
-   (writes copy the array). *)
-
-module ISet = Set.Make (Int)
+(* Board: the core Go engine. Handles captures, suicide, ko, legal moves, area
+   scoring, and eye detection. The grid is a flat int array (0 = empty,
+   1 = black, 2 = white); boards are persistent (writes copy the array). *)
 
 type color = Black | White
 type stone = Empty | Occupied of color
@@ -13,27 +10,32 @@ type board = {
   grid : int array; (* row-major; 0 empty, 1 black, 2 white *)
   sz : int;
   to_move : color;
-  prev_hash : int; (* hash of the position before the last move, for ko *)
+  prev_grid : int array option; (* grid before the last move, for exact ko *)
   last_move : int option;
   captures : int * int; (* (black's captures, white's captures) *)
 }
+
+type group_info = { stones : int list; liberties : int }
 
 let opp = function Black -> White | White -> Black
 let color_to_int = function Black -> 1 | White -> 2
 let int_to_stone = function 1 -> Occupied Black | 2 -> Occupied White | _ -> Empty
 
 let empty_board sz =
+  if sz <= 0 then invalid_arg "empty_board: size must be > 0";
   {
     grid = Array.make (sz * sz) 0;
     sz;
     to_move = Black;
-    prev_hash = 0;
+    prev_grid = None;
     last_move = None;
     captures = (0, 0);
   }
 
-let clone_board b = b (* persistent already *)
 let board_size b = b.sz
+let to_move b = b.to_move
+let last_move b = b.last_move
+let captures b = b.captures
 let board_idx b r c = (r * b.sz) + c
 let row_of b i = i / b.sz
 let col_of b i = i mod b.sz
@@ -43,38 +45,61 @@ let grid_list b = Array.to_list b.grid
 
 let neighbors_raw sz i =
   let r = i / sz and c = i mod sz in
-  (if r > 0 then [ i - sz ] else [])
-  @ (if r < sz - 1 then [ i + sz ] else [])
-  @ (if c > 0 then [ i - 1 ] else [])
-  @ if c < sz - 1 then [ i + 1 ] else []
+  let acc = if c < sz - 1 then [ i + 1 ] else [] in
+  let acc = if c > 0 then (i - 1) :: acc else acc in
+  let acc = if r < sz - 1 then (i + sz) :: acc else acc in
+  if r > 0 then (i - sz) :: acc else acc
 
 let neighbors b i = neighbors_raw b.sz i
 
 (* Flood-fill the connected group of [color] starting at [seed]. *)
 let flood_group grid sz color seed =
-  let rec go stack seen acc =
-    match stack with
-    | [] -> acc
-    | x :: xs ->
-      if ISet.mem x seen then go xs seen acc
-      else if grid.(x) <> color then go xs seen acc
-      else go (neighbors_raw sz x @ xs) (ISet.add x seen) (x :: acc)
-  in
-  go [ seed ] ISet.empty []
+  if grid.(seed) <> color then []
+  else
+    let seen = Array.make (sz * sz) false in
+    seen.(seed) <- true;
+    let rec go stack acc =
+      match stack with
+      | [] -> acc
+      | x :: xs ->
+        let r = x / sz and c = x mod sz in
+        let s = ref xs in
+        let push nb =
+          if (not seen.(nb)) && grid.(nb) = color then begin
+            seen.(nb) <- true;
+            s := nb :: !s
+          end
+        in
+        if r > 0 then push (x - sz);
+        if r < sz - 1 then push (x + sz);
+        if c > 0 then push (x - 1);
+        if c < sz - 1 then push (x + 1);
+        go !s (x :: acc)
+    in
+    go [ seed ] []
 
 let count_libs_of grid sz stones =
-  List.fold_left
-    (fun libs s ->
-      List.fold_left
-        (fun ls nb -> if grid.(nb) = 0 then ISet.add nb ls else ls)
-        libs (neighbors_raw sz s))
-    ISet.empty stones
-  |> ISet.cardinal
-
-type group_info = { stones : int list; liberties : int }
+  let seen = Array.make (sz * sz) false in
+  let libs = ref 0 in
+  let check nb =
+    if grid.(nb) = 0 && not seen.(nb) then begin
+      seen.(nb) <- true;
+      incr libs
+    end
+  in
+  List.iter
+    (fun s ->
+      let r = s / sz and c = s mod sz in
+      if r > 0 then check (s - sz);
+      if r < sz - 1 then check (s + sz);
+      if c > 0 then check (s - 1);
+      if c < sz - 1 then check (s + 1))
+    stones;
+  !libs
 
 let group_info b seed =
-  if b.grid.(seed) = 0 then { stones = []; liberties = 0 }
+  if seed < 0 || seed >= b.sz * b.sz || b.grid.(seed) = 0 then
+    { stones = []; liberties = 0 }
   else
     let color = b.grid.(seed) in
     let stones = flood_group b.grid b.sz color seed in
@@ -82,12 +107,20 @@ let group_info b seed =
 
 let liberty_count b i = (group_info b i).liberties
 
-let hash_grid grid =
-  Array.fold_left (fun h v -> ((h * 33) lxor v) land 0xFFFFFFFF) 5381 grid
+let grids_equal a b =
+  let n = Array.length a in
+  if n <> Array.length b then false
+  else
+    let rec loop i =
+      if i = n then true
+      else if a.(i) <> b.(i) then false
+      else loop (i + 1)
+    in
+    loop 0
 
-(* Remove enemy groups with no liberties that touch the given indices. *)
-let remove_dead_groups grid0 sz enemy indices =
-  let grid = Array.copy grid0 in
+(* Remove enemy groups with no liberties that touch [indices], mutating [grid]
+   in place. *)
+let remove_dead_groups_in_place grid sz enemy indices =
   let removed = ref 0 in
   List.iter
     (fun nb ->
@@ -99,23 +132,29 @@ let remove_dead_groups grid0 sz enemy indices =
         end
       end)
     indices;
-  (grid, !removed)
+  !removed
 
-(* Try to play at flat index [i]. Returns None if illegal. *)
+(* Try to play at flat index [i]. Returns None if out of bounds or illegal. *)
 let try_play_idx b i =
-  if b.grid.(i) <> 0 then None
+  let sz = b.sz in
+  if i < 0 || i >= sz * sz || b.grid.(i) <> 0 then None
   else begin
     let color = color_to_int b.to_move in
     let enemy = color_to_int (opp b.to_move) in
-    let sz = b.sz in
-    let trial0 = Array.copy b.grid in
-    trial0.(i) <- color;
-    let trial1, removed = remove_dead_groups trial0 sz enemy (neighbors_raw sz i) in
-    let own_libs = count_libs_of trial1 sz (flood_group trial1 sz color i) in
+    let trial = Array.copy b.grid in
+    trial.(i) <- color;
+    let removed =
+      remove_dead_groups_in_place trial sz enemy (neighbors_raw sz i)
+    in
+    let own_libs = count_libs_of trial sz (flood_group trial sz color i) in
     if own_libs = 0 then None (* suicide *)
     else
-      let new_hash = hash_grid trial1 in
-      if b.prev_hash <> 0 && new_hash = b.prev_hash then None (* ko *)
+      let is_ko =
+        match b.prev_grid with
+        | Some prev -> grids_equal prev trial
+        | None -> false
+      in
+      if is_ko then None
       else
         let bc, wc = b.captures in
         let captures' =
@@ -125,21 +164,31 @@ let try_play_idx b i =
         in
         Some
           {
-            grid = trial1; sz;
+            grid = trial;
+            sz;
             to_move = opp b.to_move;
-            prev_hash = hash_grid b.grid;
+            prev_grid = Some b.grid;
             last_move = Some i;
             captures = captures';
           }
   end
 
-let try_play b r c = try_play_idx b (board_idx b r c)
+let try_play b r c =
+  if r < 0 || r >= b.sz || c < 0 || c >= b.sz then None
+  else try_play_idx b (board_idx b r c)
 
 let pass_move b =
-  { b with to_move = opp b.to_move; last_move = None; prev_hash = 0 }
+  { b with to_move = opp b.to_move; last_move = None; prev_grid = None }
 
 let legal_moves b =
-  List.filter (fun i -> b.grid.(i) = 0) (List.init (Array.length b.grid) Fun.id)
+  let n = b.sz * b.sz in
+  let rec go i acc =
+    if i < 0 then acc
+    else if b.grid.(i) = 0 && Option.is_some (try_play_idx b i) then
+      go (i - 1) (i :: acc)
+    else go (i - 1) acc
+  in
+  go (n - 1) []
 
 let compute_territory b =
   let n = b.sz * b.sz in
@@ -156,16 +205,20 @@ let compute_territory b =
           else begin
             visited.(x) <- true;
             incr region;
-            let more =
-              List.filter_map
-                (fun nb ->
+            let next_stack =
+              List.fold_left
+                (fun st nb ->
                   match b.grid.(nb) with
-                  | 0 -> if visited.(nb) then None else Some nb
-                  | 1 -> touch_b := true; None
-                  | _ -> touch_w := true; None)
-                (neighbors_raw b.sz x)
+                  | 0 -> if visited.(nb) then st else nb :: st
+                  | 1 ->
+                    touch_b := true;
+                    st
+                  | _ ->
+                    touch_w := true;
+                    st)
+                xs (neighbors_raw b.sz x)
             in
-            flood (more @ xs)
+            flood next_stack
           end
       in
       flood [ i ];
@@ -175,30 +228,37 @@ let compute_territory b =
   done;
   (!bt, !wt)
 
-(* Chinese-style area score from Black's perspective. *)
-let area_score b =
+(* Chinese-style area score from Black's perspective, minus optional komi. *)
+let area_score ?(komi = 0.0) b =
   let bs = ref 0 and ws = ref 0 in
-  Array.iter (fun v -> if v = 1 then incr bs else if v = 2 then incr ws) b.grid;
+  Array.iter
+    (fun v -> if v = 1 then incr bs else if v = 2 then incr ws)
+    b.grid;
   let bt, wt = compute_territory b in
-  float_of_int (!bs + bt) -. float_of_int (!ws + wt)
+  float_of_int (!bs + bt) -. float_of_int (!ws + wt) -. komi
 
 let is_own_eye b i color =
   let sz = b.sz in
-  let col_i = color_to_int color in
-  let r = i / sz and c = i mod sz in
-  let all_friendly = List.for_all (fun nb -> b.grid.(nb) = col_i) (neighbors_raw sz i) in
-  let diags =
-    List.concat_map
-      (fun dr ->
-        List.filter_map
-          (fun dc ->
-            let nr = r + dr and nc = c + dc in
-            if nr >= 0 && nr < sz && nc >= 0 && nc < sz then Some ((nr * sz) + nc)
-            else None)
-          [ -1; 1 ])
-      [ -1; 1 ]
-  in
-  let diag_count = List.length diags in
-  let diag_friends = List.length (List.filter (fun d -> b.grid.(d) = col_i) diags) in
-  all_friendly
-  && if diag_count < 4 then diag_friends = diag_count else diag_friends >= 3
+  if i < 0 || i >= sz * sz || b.grid.(i) <> 0 then false
+  else
+    let col_i = color_to_int color in
+    let r = i / sz and c = i mod sz in
+    let all_friendly =
+      List.for_all (fun nb -> b.grid.(nb) = col_i) (neighbors_raw sz i)
+    in
+    if not all_friendly then false
+    else
+      let diag_count = ref 0 and diag_friends = ref 0 in
+      List.iter
+        (fun dr ->
+          List.iter
+            (fun dc ->
+              let nr = r + dr and nc = c + dc in
+              if nr >= 0 && nr < sz && nc >= 0 && nc < sz then begin
+                incr diag_count;
+                if b.grid.((nr * sz) + nc) = col_i then incr diag_friends
+              end)
+            [ -1; 1 ])
+        [ -1; 1 ];
+      if !diag_count < 4 then !diag_friends = !diag_count
+      else !diag_friends >= 3

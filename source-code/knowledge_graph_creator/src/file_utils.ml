@@ -1,12 +1,7 @@
-(* File helpers: read text, parse the JSON `.meta` files, and load the entity
-   corpora. Ported from the Haskell FileUtils module (the meta parser uses
-   Yojson instead of Text.JSON.Generic). *)
+(* File helpers: read text, parse JSON .meta files, and load entity corpora. *)
 
 let read_file path =
-  let ic = open_in_bin path in
-  Fun.protect
-    ~finally:(fun () -> close_in ic)
-    (fun () -> really_input_string ic (in_channel_length ic))
+  In_channel.with_open_bin path In_channel.input_all
 
 let file_to_string path = read_file path
 let file_to_word_tokens path = Nlp_utils.split_words_keep_case (read_file path)

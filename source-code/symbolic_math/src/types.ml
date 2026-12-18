@@ -2,7 +2,7 @@
    domains, variables, constants, monomial terms, polynomials, and integrals. *)
 
 (* 1. Domain *)
-type domain = Real | Complex | Integer_
+type domain = Real | Complex | Integer
 
 (* 2. Variable *)
 type variable = { var_name : string; var_domain : domain }
@@ -62,6 +62,12 @@ let make_polynomial var terms domain =
   let tbl = Hashtbl.create 16 in
   List.iter
     (fun t ->
+      if not (variable_eq t.term_variable var) then
+        invalid_arg
+          (Printf.sprintf
+             "make_polynomial: term variable %s does not match polynomial \
+              variable %s"
+             t.term_variable.var_name var.var_name);
       let e = t.term_exponent in
       let c =
         match Hashtbl.find_opt tbl e with
@@ -112,14 +118,24 @@ let polynomial_scale s p =
     (List.map (term_scale s) p.poly_terms)
     p.poly_domain
 
-let rec rat_pow r n = if n <= 0 then Rational.one else Rational.mul r (rat_pow r (n - 1))
+let rat_pow r n =
+  let rec loop acc base exp =
+    if exp = 0 then acc
+    else if exp mod 2 = 1 then
+      loop (Rational.mul acc base) (Rational.mul base base) (exp / 2)
+    else loop acc (Rational.mul base base) (exp / 2)
+  in
+  if n < 0 then loop Rational.one (Rational.div Rational.one r) (-n)
+  else loop Rational.one r n
 
 let float_pow x n =
-  let r = ref 1.0 in
-  for _ = 1 to n do
-    r := !r *. x
-  done;
-  !r
+  let rec loop acc base exp =
+    if exp = 0 then acc
+    else if exp mod 2 = 1 then loop (acc *. base) (base *. base) (exp / 2)
+    else loop acc (base *. base) (exp / 2)
+  in
+  if n < 0 then loop 1.0 (1.0 /. x) (-n)
+  else loop 1.0 x n
 
 (* Exact evaluation over rationals. *)
 let polynomial_evaluate_q p x =
@@ -150,7 +166,7 @@ let identity_polynomial var =
   make_polynomial var [ make_term Rational.one var 1 ] Real
 
 (* 6. SymIntegral: a definite or indefinite integral. A bound is either an
-   exact number or a named constant (the OCaml form of Either Rational Constant). *)
+   exact rational number or a named constant. *)
 type bound = BNum of Rational.t | BConst of constant
 
 type sym_integral = {
@@ -161,13 +177,20 @@ type sym_integral = {
 }
 
 let make_integral integrand var lower upper =
+  if not (variable_eq integrand.poly_variable var) then
+    invalid_arg
+      (Printf.sprintf
+         "make_integral: integrand variable %s does not match integration \
+          variable %s"
+         integrand.poly_variable.var_name var.var_name);
   match (lower, upper) with
   | Some _, None | None, Some _ ->
-      failwith "make_integral: either both bounds or neither must be provided"
+      invalid_arg
+        "make_integral: either both bounds or neither must be provided"
   | _ ->
       { integrand; int_variable = var; int_lower = lower; int_upper = upper }
 
-let integral_definite_p i = match i.int_lower with Some _ -> true | None -> false
+let is_definite i = match i.int_lower with Some _ -> true | None -> false
 
 let bound_to_string = function
   | BNum r -> Rational.to_string r

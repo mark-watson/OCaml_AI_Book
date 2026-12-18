@@ -1,6 +1,4 @@
-(* Marshal the game state to the exact JSON shape the frontend index.html reads.
-   Ported from the Haskell makePayload (the field names match the Aeson-derived
-   keys, e.g. hlNorth, bePlayer, pcCard, nsBelow). *)
+(* Marshal the game state to the JSON shape consumed by app/index.html. *)
 
 open Types
 
@@ -18,23 +16,35 @@ let show_suit_full = function
 
 let opt_string f = function Some x -> `String (f x) | None -> `Null
 let card_codes cards = `List (List.map (fun c -> `String (show_card c)) cards)
-
-let hand_list get (m : card list Engine.PMap.t) =
-  `Assoc
-    [ ("hlNorth", card_codes (get North m)); ("hlEast", card_codes (get East m));
-      ("hlSouth", card_codes (get South m)); ("hlWest", card_codes (get West m)) ]
+let hidden_codes cards = `List (List.map (fun _ -> `String "??") cards)
 
 let pmap_find p m = Engine.PMap.find p m
+
+let hand_list ~visible (m : card list Engine.PMap.t) =
+  let encode p =
+    let cards = pmap_find p m in
+    if visible p then card_codes cards else hidden_codes cards
+  in
+  `Assoc
+    [ ("hlNorth", encode North); ("hlEast", encode East);
+      ("hlSouth", encode South); ("hlWest", encode West) ]
 
 let played_card p c =
   `Assoc [ ("pcPlayer", `String (show_player p)); ("pcCard", `String (show_card c)) ]
 
-let last_of = function [] -> None | l -> Some (List.nth l (List.length l - 1))
+let rec last_of = function
+  | [] -> None
+  | [ x ] -> Some x
+  | _ :: xs -> last_of xs
 
 let rubber_state_json (rs : Scoring.rubber_state) =
+  let ns_total, ew_total = Scoring.rubber_total_scores rs in
   `Assoc
     [ ("nsBelow", `Int rs.ns_below); ("ewBelow", `Int rs.ew_below);
+      ("nsBelowTotal", `Int rs.ns_below_total);
+      ("ewBelowTotal", `Int rs.ew_below_total);
       ("nsAbove", `Int rs.ns_above); ("ewAbove", `Int rs.ew_above);
+      ("nsTotal", `Int ns_total); ("ewTotal", `Int ew_total);
       ("nsGames", `Int rs.ns_games); ("ewGames", `Int rs.ew_games);
       ("nsVulnerable", `Bool rs.ns_vulnerable);
       ("ewVulnerable", `Bool rs.ew_vulnerable);
@@ -64,6 +74,13 @@ let make_payload (gs : Engine.game_state) (rs : Scoring.rubber_state) deal_num
   let is_dummy_vis =
     gs.phase = Playing && (gs.cards_played <> [] || human_plays_this)
   in
+  let is_hand_visible p =
+    match gs.phase with
+    | Scoring | Done -> true
+    | _ ->
+      p = gs.human_player
+      || (is_dummy_vis && Some p = gs.dummy)
+  in
   let played_card_list =
     `List (List.rev_map (fun (p, c) -> played_card p c) gs.current_trick)
   in
@@ -71,7 +88,9 @@ let make_payload (gs : Engine.game_state) (rs : Scoring.rubber_state) deal_num
     `List
       (List.rev_map
          (fun (p, b) ->
-           `Assoc [ ("bePlayer", `String (show_player p)); ("beBid", `String (show_bid b)) ])
+           `Assoc
+             [ ("bePlayer", `String (show_player p));
+               ("beBid", `String (show_bid b)) ])
          gs.bid_history)
   in
   `Assoc
@@ -80,8 +99,8 @@ let make_payload (gs : Engine.game_state) (rs : Scoring.rubber_state) deal_num
       ("vulnerability", `String (show_vul gs.vulnerability));
       ("humanPlayer", `String (show_player gs.human_player));
       ("activeActor", opt_string show_player actor);
-      ("hands", hand_list pmap_find gs.hands);
-      ("originalHands", hand_list pmap_find gs.original_hands);
+      ("hands", hand_list ~visible:is_hand_visible gs.hands);
+      ("originalHands", hand_list ~visible:is_hand_visible gs.original_hands);
       ("bidHistory", bid_entry_list);
       ("contract", opt_string show_bid gs.contract);
       ("declarer", opt_string show_player gs.declarer);

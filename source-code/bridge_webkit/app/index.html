@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Haskell Rubber Bridge</title>
+<title>OCaml Rubber Bridge</title>
 <style>
   :root {
     --felt-color-1: #0f3d2f;
@@ -289,8 +289,8 @@
   }
 
   @keyframes scaleIn {
-    from { transform: scale(0.9) opacity: 0; }
-    to { transform: scale(1) opacity: 1; }
+    from { transform: scale(0.9); opacity: 0; }
+    to { transform: scale(1); opacity: 1; }
   }
 
   .bid-board-title {
@@ -499,7 +499,6 @@
   /* Hidden Hand Styles */
   .hidden-hand-cards {
     display: flex;
-    gap: -45px;
   }
 
   .hidden-hand-cards .card {
@@ -742,18 +741,29 @@
     cardDiv.className = `card ${isRed ? 'red' : ''} ${isLegal ? 'legal' : ''}`;
     
     const suitSymbol = { 'S': '♠', 'H': '♥', 'D': '♦', 'C': '♣' }[suit] || suit;
-    
-    cardDiv.innerHTML = `
-      <div class="card-top">
-        <div class="card-val">${val}</div>
-        <div class="card-suit">${suitSymbol}</div>
-      </div>
-      <div class="card-center-suit">${suitSymbol}</div>
-      <div class="card-top" style="transform: rotate(180deg)">
-        <div class="card-val">${val}</div>
-        <div class="card-suit">${suitSymbol}</div>
-      </div>
-    `;
+
+    const makeCorner = (rotated) => {
+      const top = document.createElement('div');
+      top.className = 'card-top';
+      if (rotated) top.style.transform = 'rotate(180deg)';
+      const vEl = document.createElement('div');
+      vEl.className = 'card-val';
+      vEl.textContent = val;
+      const sEl = document.createElement('div');
+      sEl.className = 'card-suit';
+      sEl.textContent = suitSymbol;
+      top.appendChild(vEl);
+      top.appendChild(sEl);
+      return top;
+    };
+
+    const center = document.createElement('div');
+    center.className = 'card-center-suit';
+    center.textContent = suitSymbol;
+
+    cardDiv.appendChild(makeCorner(false));
+    cardDiv.appendChild(center);
+    cardDiv.appendChild(makeCorner(true));
 
     return cardDiv;
   }
@@ -770,7 +780,7 @@
   // Invoke backend command via JS Bridge
   async function invokeBackend(command, payload) {
     try {
-      const response = await window.webkit_haskell.invoke(command, payload);
+      const response = await window.webview.invoke(command, payload);
       if (response && response.error) {
         console.error("Backend error:", response.error);
         alert(response.error);
@@ -809,9 +819,8 @@
     for (let level = 1; level <= 7; level++) {
       const row = document.createElement('div');
       row.className = 'bid-row';
-      
+
       const label = document.createElement('div');
-      row.className = 'bid-row';
       label.className = 'bid-row-label';
       label.textContent = level;
       row.appendChild(label);
@@ -819,7 +828,7 @@
       strains.forEach(strain => {
         const btn = document.createElement('button');
         btn.className = 'bid-btn';
-        btn.innerHTML = symbols[strain];
+        btn.textContent = symbols[strain];
         const bidCode = `${level}${strain}`;
         const thisIdx = getBidIndex(bidCode);
         
@@ -841,12 +850,11 @@
     rdblBtn.disabled = true;
 
     if (gameState.bidHistory && gameState.bidHistory.length > 0) {
-      // Traverse backwards to find last non-pass bid
+      // Traverse backwards (chronological list) to find the latest non-pass bid
       let lastBid = null;
       let lastBidSide = null;
-      let isDoubled = gameState.doubled;
 
-      for (let i = 0; i < gameState.bidHistory.length; i++) {
+      for (let i = gameState.bidHistory.length - 1; i >= 0; i--) {
         const bid = gameState.bidHistory[i].beBid;
         const player = gameState.bidHistory[i].bePlayer;
         if (bid !== "Pass") {
@@ -857,12 +865,11 @@
       }
 
       if (lastBid && lastBid !== "Dbl" && lastBid !== "Rdbl") {
-        if (lastBidSide !== 0 && isDoubled === 0) {
+        if (lastBidSide !== 0) {
           dblBtn.disabled = false;
         }
-      }
-      if (lastBid && isDoubled === 1) {
-        if (lastBidSide === 0) {
+      } else if (lastBid === "Dbl") {
+        if (lastBidSide !== 0) {
           rdblBtn.disabled = false;
         }
       }
@@ -1042,8 +1049,12 @@
     if (rb.nsVulnerable && rb.ewVulnerable) vulStr = "Both";
     else if (rb.nsVulnerable) vulStr = "N-S Only";
     else if (rb.ewVulnerable) vulStr = "E-W Only";
-    document.getElementById('score-vul').innerHTML = 
-      `<span class="vul-pill ${vulStr === 'None' ? 'none' : 'vul'}">${vulStr}</span>`;
+    const vulEl = document.getElementById('score-vul');
+    vulEl.textContent = '';
+    const vulPill = document.createElement('span');
+    vulPill.className = `vul-pill ${vulStr === 'None' ? 'none' : 'vul'}`;
+    vulPill.textContent = vulStr;
+    vulEl.appendChild(vulPill);
       
     document.getElementById('score-dealer').textContent = gameState.dealer;
     document.getElementById('score-deal-num').textContent = gameState.dealNum;
@@ -1057,8 +1068,12 @@
     actionsEl.innerHTML = '';
 
     if (gameState.phase === "Bidding") {
+      textEl.textContent = '';
       if (gameState.activeActor === "South") {
-        textEl.innerHTML = '<span class="status-line">Your turn to bid!</span>';
+        const span = document.createElement('span');
+        span.className = 'status-line';
+        span.textContent = 'Your turn to bid!';
+        textEl.appendChild(span);
       } else {
         textEl.textContent = `Bidding phase. ${gameState.activeActor} is contemplating...`;
       }
@@ -1069,15 +1084,26 @@
       const lead = gameState.activeActor;
       const isLeadHuman = lead === "South" || (lead === "North" && gameState.dummyVisible && gameState.dummy === "North");
 
-      let playText = `Contract: <strong>${contr}</strong> by ${decl}${dbl}. `;
+      textEl.textContent = '';
+      textEl.appendChild(document.createTextNode('Contract: '));
+      const strongContr = document.createElement('strong');
+      strongContr.textContent = contr;
+      textEl.appendChild(strongContr);
+      textEl.appendChild(document.createTextNode(` by ${decl}${dbl}. `));
+
       if (gameState.lastCompletedTrick && gameState.lastCompletedTrick.length > 0 && (!gameState.currentTrick || gameState.currentTrick.length === 0)) {
-        playText += `<span class="status-line">${gameState.trickLead} wins the trick!</span>`;
+        const span = document.createElement('span');
+        span.className = 'status-line';
+        span.textContent = `${gameState.trickLead} wins the trick!`;
+        textEl.appendChild(span);
       } else if (isLeadHuman) {
-        playText += `<span class="status-line">Your turn to play! (Select card from ${lead === 'South' ? 'South' : 'North/Dummy'})</span>`;
+        const span = document.createElement('span');
+        span.className = 'status-line';
+        span.textContent = `Your turn to play! (Select card from ${lead === 'South' ? 'South' : 'North/Dummy'})`;
+        textEl.appendChild(span);
       } else {
-        playText += `Playing phase. ${lead}'s turn to play.`;
+        textEl.appendChild(document.createTextNode(`Playing phase. ${lead}'s turn to play.`));
       }
-      textEl.innerHTML = playText;
     } else if (gameState.phase === "Scoring") {
       const tricksNs = gameState.tricksNs;
       const tricksEw = gameState.tricksEw;
@@ -1103,11 +1129,21 @@
       actionsEl.appendChild(nextBtn);
     } else if (gameState.phase === "Done") {
       // Rubber finished!
-      const nsTotal = rb.nsAbove + (rb.nsGames >= 2 ? (rb.ewGames === 0 ? 700 : 500) : 0);
-      const ewTotal = rb.ewAbove + (rb.ewGames >= 2 ? (rb.nsGames === 0 ? 700 : 500) : 0);
-      const winner = nsTotal > ewTotal ? "N-S" : "E-W";
-      
-      textEl.innerHTML = `<strong>RUBBER OVER!</strong> ${winner} wins. Final Scores: N-S: ${nsTotal}, E-W: ${ewTotal}`;
+      const nsTotal = typeof rb.nsTotal === "number"
+        ? rb.nsTotal
+        : (rb.nsBelowTotal || 0) + rb.nsAbove + (rb.nsGames >= 2 ? (rb.ewGames === 0 ? 700 : 500) : 0);
+      const ewTotal = typeof rb.ewTotal === "number"
+        ? rb.ewTotal
+        : (rb.ewBelowTotal || 0) + rb.ewAbove + (rb.ewGames >= 2 ? (rb.nsGames === 0 ? 700 : 500) : 0);
+      const outcome = nsTotal === ewTotal
+        ? "It's a tie!"
+        : (nsTotal > ewTotal ? "N-S wins." : "E-W wins.");
+
+      textEl.textContent = '';
+      const strongOver = document.createElement('strong');
+      strongOver.textContent = 'RUBBER OVER!';
+      textEl.appendChild(strongOver);
+      textEl.appendChild(document.createTextNode(` ${outcome} Final Scores: N-S: ${nsTotal}, E-W: ${ewTotal}`));
 
       const resetBtn = document.createElement('button');
       resetBtn.className = 'banner-btn';

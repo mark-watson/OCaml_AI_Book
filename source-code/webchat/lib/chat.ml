@@ -2,8 +2,13 @@
    single-page HTML. Keeping these out of the Dream handler lets the tests run
    without a server or an API key. *)
 
-(* The model is named once here; change it to try another Gemini model. *)
-let default_model = "gemini-3.5-flash"
+(* Default Gemini model; override at runtime with GEMINI_MODEL. *)
+let default_model = "gemini-2.5-flash"
+
+let model_from_env () =
+  match Sys.getenv_opt "GEMINI_MODEL" with
+  | Some m when String.trim m <> "" -> String.trim m
+  | _ -> default_model
 
 let endpoint_for model =
   "https://generativelanguage.googleapis.com/v1beta/models/" ^ model
@@ -21,20 +26,39 @@ let gemini_request prompt =
 
 let text_of_json json =
   let open Yojson.Safe.Util in
-  match json |> member "candidates" |> to_list with
-  | candidate :: _ -> (
-    match candidate |> member "content" |> member "parts" |> to_list with
-    | part :: _ -> Ok (part |> member "text" |> to_string)
-    | [] -> Error "No content in response")
-  | [] -> Error "No candidates in response"
-  | exception _ -> Error "Failed to parse Gemini response"
+  try
+    match json |> member "candidates" |> to_list with
+    | candidate :: _ -> (
+        let parts =
+          candidate |> member "content" |> member "parts" |> to_list
+        in
+        let texts =
+          List.filter_map
+            (fun part -> part |> member "text" |> to_string_option)
+            parts
+        in
+        match texts with
+        | [] -> Error "No content in response"
+        | _ -> Ok (String.concat "" texts))
+    | [] -> Error "No candidates in response"
+  with Type_error (msg, _) ->
+    Error ("Failed to parse Gemini response: " ^ msg)
 
-(* Read the "prompt" field from the browser's POST body. *)
+(* Read and validate the "prompt" field from the browser's POST body. *)
 let prompt_of_body body =
   try
-    Yojson.Safe.from_string body |> Yojson.Safe.Util.member "prompt"
-    |> Yojson.Safe.Util.to_string
-  with _ -> ""
+    let prompt =
+      Yojson.Safe.from_string body
+      |> Yojson.Safe.Util.member "prompt"
+      |> Yojson.Safe.Util.to_string
+      |> String.trim
+    in
+    if prompt = "" then Error "Prompt must not be empty"
+    else Ok prompt
+  with
+  | Yojson.Json_error msg -> Error ("Invalid JSON body: " ^ msg)
+  | Yojson.Safe.Util.Type_error (msg, _) ->
+      Error ("Invalid prompt field: " ^ msg)
 
 let page =
   {page|<!DOCTYPE html>
@@ -61,7 +85,11 @@ let page =
          body: JSON.stringify({ prompt: prompt })
        });
        const data = await response.json();
-       responseDiv.innerText = data.text;
+       if (!response.ok || data.error) {
+         responseDiv.innerText = data.error || ('Request failed with status ' + response.status);
+       } else {
+         responseDiv.innerText = data.text || '';
+       }
      } catch (error) {
        console.error('Error:', error);
        responseDiv.innerText = 'Error occurred while fetching response';

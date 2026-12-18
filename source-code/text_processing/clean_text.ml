@@ -1,49 +1,38 @@
-(* Clean up free text: separate punctuation, drop noise characters, and
-   remove stop words. A pure port of the Haskell CleanText example. *)
+(* Clean free text: separate punctuation, drop noise characters, and remove stop words. *)
 
-let noise_characters =
-  [ '['; ']'; '{'; '}'; '\n'; '\t'; '&'; '^'; '@'; '%'; '$'; '#' ]
+let is_noise = function
+  | '[' | ']' | '{' | '}' | '\n' | '\t' | '&' | '^' | '@' | '%' | '$' | '#' -> true
+  | _ -> false
 
-let substitute_noise_characters s =
-  String.map (fun c -> if List.mem c noise_characters then ' ' else c) s
+let is_punct = function
+  | ';' | ',' | '.' -> true
+  | _ -> false
 
-(* Replace every occurrence of [old_s] with [new_s]. OCaml has no String.replace. *)
-let replace_str old_s new_s s =
-  let ol = String.length old_s in
-  if ol = 0 then s
-  else begin
-    let buf = Buffer.create (String.length s) in
-    let n = String.length s in
-    let i = ref 0 in
-    while !i < n do
-      if !i + ol <= n && String.sub s !i ol = old_s then begin
-        Buffer.add_string buf new_s;
-        i := !i + ol
-      end
-      else begin
-        Buffer.add_char buf s.[!i];
-        incr i
-      end
-    done;
-    Buffer.contents buf
-  end
-
+(* Single-pass normalization: pad punctuation with spaces and replace noise with spaces. *)
 let clean_text s =
-  s
-  |> replace_str ";" " ; "
-  |> replace_str "," " , "
-  |> replace_str "." " . "
-  |> substitute_noise_characters
+  let n = String.length s in
+  let buf = Buffer.create (n + 16) in
+  for i = 0 to n - 1 do
+    let c = s.[i] in
+    if is_punct c then begin
+      Buffer.add_char buf ' ';
+      Buffer.add_char buf c;
+      Buffer.add_char buf ' '
+    end
+    else if is_noise c then Buffer.add_char buf ' '
+    else Buffer.add_char buf c
+  done;
+  Buffer.contents buf
   |> String.split_on_char ' '
-  |> List.filter (fun x -> String.length x > 0)
+  |> List.filter (fun x -> x <> "")
   |> String.concat " "
 
 let stop_words = [ "a"; "the"; "that"; "of"; "an"; "and" ]
 
 let remove_stop_words s =
   String.split_on_char ' ' s
-  |> List.filter (fun x -> x <> "")
-  |> List.filter (fun x -> not (List.mem (String.lowercase_ascii x) stop_words))
+  |> List.filter (fun x ->
+         x <> "" && not (List.mem (String.lowercase_ascii x) stop_words))
   |> String.concat " "
 
 let () =

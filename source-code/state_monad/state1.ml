@@ -1,6 +1,5 @@
-(* Haskell's State monad comes from the mtl library. OCaml has no such
-   built-in, so we define a tiny State module. A stateful computation is a
-   function from a starting state to a (result, new state) pair. *)
+(* A State monad: a stateful computation is a function from a starting state
+   to a (result, new state) pair. *)
 
 module State = struct
   type ('s, 'a) t = 's -> 'a * 's
@@ -10,10 +9,9 @@ module State = struct
     let a, s' = m s in
     (f a) s'
 
-  (* let* enables do-notation style sequencing *)
   let ( let* ) = bind
   let ( >>= ) = bind
-  let ( >> ) m1 m2 = bind m1 (fun _ -> m2)
+  let ( >> ) (m1 : ('s, unit) t) m2 = bind m1 (fun () -> m2)
 
   let get s = (s, s)
   let put n _ = ((), n)
@@ -26,7 +24,7 @@ end
 
 open State
 
-(* Increment the state, returning the old value. do-notation style. *)
+(* Increment the state, returning the old value. *)
 let increment_state =
   let* n = get in
   let* () = put (n + 1) in
